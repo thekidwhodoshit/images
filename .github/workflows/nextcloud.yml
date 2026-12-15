@@ -36,14 +36,23 @@ jobs:
           test -n "$NEXTCLOUD_SHA256" || { echo "NEXTCLOUD_SHA256 is empty"; exit 1; }
 
       - name: Install apko
-        run: go install chainguard.dev/apko@latest
+        run: go install chainguard.dev/apko@v1.5.17
 
       - name: Log in to the registry
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login "$REGISTRY" -u "${{ github.actor }}" --password-stdin
 
+      - name: Check the lockfile is current
+        run: |
+          "$(go env GOPATH)/bin/apko" lock --arch amd64 nextcloud/apko.yaml
+          if [ -n "$(git status --porcelain -- nextcloud/apko.lock.json)" ]; then
+            echo "nextcloud/apko.lock.json is missing or stale; commit the output of apko lock"
+            exit 1
+          fi
+
       - name: Publish the runtime base
         run: |
-          "$(go env GOPATH)/bin/apko" publish nextcloud/apko.yaml \
+          "$(go env GOPATH)/bin/apko" publish --arch amd64 \
+            --lockfile nextcloud/apko.lock.json nextcloud/apko.yaml \
             "$REGISTRY/$IMAGE/nextcloud-base:${{ github.sha }}"
 
       - name: Fetch and verify the release
