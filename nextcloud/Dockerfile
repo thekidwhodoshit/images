@@ -10,4 +10,5 @@ FROM ${BASE}
 ADD --chown=65532:65532 nextcloud.tar.bz2 /var/www
 
 USER 65532:65532
-CMD ["/usr/sbin/php-fpm", "--nodaemonize"]
+ENTRYPOINT ["/usr/sbin/php-fpm"]
+CMD ["--nodaemonize"]
