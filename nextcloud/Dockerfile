@@ -9,6 +9,10 @@ FROM ${BASE}
 # Ownership is set here because nothing at runtime can chown.
 ADD --chown=65532:65532 nextcloud.tar.bz2 /var/www
 
+# The package ships this file with a [::]:9000 listener, which sorts after
+# www.conf and wins. Replacing it leaves one readable value: loopback only.
+COPY zz-apko.conf /etc/php/php-fpm.d/zz-apko.conf
+
 USER 65532:65532
 ENTRYPOINT ["/usr/sbin/php-fpm"]
 CMD ["--nodaemonize"]
