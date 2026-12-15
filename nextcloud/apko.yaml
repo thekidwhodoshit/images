@@ -1,32 +1,33 @@
-keyring:
-  - https://packages.wolfi.dev/os/wolfi-signing.rsa.pub
-repositories:
-  - https://packages.wolfi.dev/os
-packages:
-  - wolfi-baselayout
-  - ca-certificates-bundle
-  - tzdata
-  - php-8.3
-  - php-8.3-fpm
-  - php-8.3-fpm-config
-  - php-8.3-apcu
-  - php-8.3-ctype
-  - php-8.3-curl
-  - php-8.3-dom
-  - php-8.3-exif
-  - php-8.3-fileinfo
-  - php-8.3-gd
-  - php-8.3-intl
-  - php-8.3-mbstring
-  - php-8.3-opcache
-  - php-8.3-openssl
-  - php-8.3-pdo_pgsql
-  - php-8.3-posix
-  - php-8.3-redis
-  - php-8.3-simplexml
-  - php-8.3-sodium
-  - php-8.3-xml
-  - php-8.3-zip
+contents:
+  keyring:
+    - https://packages.wolfi.dev/os/wolfi-signing.rsa.pub
+  repositories:
+    - https://packages.wolfi.dev/os
+  packages:
+    - wolfi-baselayout
+    - ca-certificates-bundle
+    - tzdata
+    - php-8.3
+    - php-8.3-fpm
+    - php-8.3-fpm-config
+    - php-8.3-apcu
+    - php-8.3-ctype
+    - php-8.3-curl
+    - php-8.3-dom
+    - php-8.3-exif
+    - php-8.3-fileinfo
+    - php-8.3-gd
+    - php-8.3-intl
+    - php-8.3-mbstring
+    - php-8.3-opcache
+    - php-8.3-openssl
+    - php-8.3-pdo_pgsql
+    - php-8.3-posix
+    - php-8.3-redis
+    - php-8.3-simplexml
+    - php-8.3-sodium
+    - php-8.3-xml
+    - php-8.3-zip
 
 accounts:
   groups:
