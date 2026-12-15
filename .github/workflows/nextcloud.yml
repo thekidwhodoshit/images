@@ -15,8 +15,8 @@ on:
 
 env:
   # Set both of these for each release. The build refuses to run with either empty.
-  NEXTCLOUD_VERSION: ""
-  NEXTCLOUD_SHA256: ""
+  NEXTCLOUD_VERSION: "35.0.4"
+  NEXTCLOUD_SHA256: "512ba61a58aa033d42c1fe672637c26c3826b78684e18260f1447a55d3d1d5ec"
   REGISTRY: ghcr.io
   IMAGE: thekidwhodoshit/images
 
