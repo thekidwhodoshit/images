@@ -41,13 +41,26 @@ jobs:
       - name: Log in to the registry
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login "$REGISTRY" -u "${{ github.actor }}" --password-stdin
 
-      - name: Check the lockfile is current
+      - name: Generate the lockfile
+        id: lock
         run: |
           "$(go env GOPATH)/bin/apko" lock --arch amd64 nextcloud/apko.yaml
           if [ -n "$(git status --porcelain -- nextcloud/apko.lock.json)" ]; then
-            echo "nextcloud/apko.lock.json is missing or stale; commit the output of apko lock"
-            exit 1
+            echo "stale=true" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Upload the generated lockfile
+        if: steps.lock.outputs.stale == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: apko-lock
+          path: nextcloud/apko.lock.json
+
+      - name: Fail while the lockfile is missing or stale
+        if: steps.lock.outputs.stale == 'true'
+        run: |
+          echo "nextcloud/apko.lock.json is missing or stale; download the apko-lock artifact from this run and commit it"
+          exit 1
 
       - name: Publish the runtime base
         run: |
