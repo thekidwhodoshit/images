@@ -2,7 +2,7 @@
   "version": "v1",
   "config": {
     "name": "nextcloud/apko.yaml",
-    "checksum": "sha256-mq+ByIIF49dJNXRG+ghnzVF6EpzMY66PLIqjasepCjs="
+    "checksum": "sha256-LrRF1YbBhNSvpxJ2jlDLUqdertG0yAbUlRaydSmP8Z8="
   },
   "contents": {
     "keyring": [
@@ -1636,6 +1636,44 @@
           "checksum": "sha256-hEmnmqU00RSBn+fBzMrjzaDYUBAai0sV5slTyzheMNc="
         },
         "checksum": "Q13MR4Z9X5yqRW0wnLSEGSHKczkdw="
+      },
+      {
+        "name": "php-8.3-pdo-config",
+        "url": "https://packages.wolfi.dev/os/x86_64/php-8.3-pdo-config-8.3.37-r1.apk",
+        "version": "8.3.37-r1",
+        "architecture": "x86_64",
+        "signature": {
+          "range": "",
+          "checksum": ""
+        },
+        "control": {
+          "range": "bytes=0-26508",
+          "checksum": "sha1-evX3wnlzshRafM3XLX50FoTc0fs="
+        },
+        "data": {
+          "range": "bytes=26509-28136",
+          "checksum": "sha256-OaP/4QGMFuaW3qbHhBOBVKCOAmrHUDY8D92XLtG+d2A="
+        },
+        "checksum": "Q1evX3wnlzshRafM3XLX50FoTc0fs="
+      },
+      {
+        "name": "php-8.3-pdo",
+        "url": "https://packages.wolfi.dev/os/x86_64/php-8.3-pdo-8.3.37-r1.apk",
+        "version": "8.3.37-r1",
+        "architecture": "x86_64",
+        "signature": {
+          "range": "",
+          "checksum": ""
+        },
+        "control": {
+          "range": "bytes=0-26546",
+          "checksum": "sha1-hhs5se3L5kz3OG68N4jYGqw3Xuc="
+        },
+        "data": {
+          "range": "bytes=26547-87327",
+          "checksum": "sha256-WRlUCN8K2JCkTXvcuVKfDBlHpCqLIiA+Q6wM3WaZkHo="
+        },
+        "checksum": "Q1hhs5se3L5kz3OG68N4jYGqw3Xuc="
       },
       {
         "name": "php-8.3-pdo_pgsql-config",
