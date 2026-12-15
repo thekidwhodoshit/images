@@ -1,0 +1,67 @@
+name: nextcloud
+
+# Scheduled workflows are disabled on repositories with no recent activity, so
+# this schedule is a convenience and not a guarantee.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "nextcloud/**"
+      - ".github/workflows/nextcloud.yml"
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+env:
+  # Set both of these for each release. The build refuses to run with either empty.
+  NEXTCLOUD_VERSION: ""
+  NEXTCLOUD_SHA256: ""
+  REGISTRY: ghcr.io
+  IMAGE: thekidwhodoshit/images
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@v5
+
+      - name: Require a release version and its digest
+        run: |
+          test -n "$NEXTCLOUD_VERSION" || { echo "NEXTCLOUD_VERSION is empty"; exit 1; }
+          test -n "$NEXTCLOUD_SHA256" || { echo "NEXTCLOUD_SHA256 is empty"; exit 1; }
+
+      - name: Install apko
+        run: go install chainguard.dev/apko@latest
+
+      - name: Log in to the registry
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login "$REGISTRY" -u "${{ github.actor }}" --password-stdin
+
+      - name: Publish the runtime base
+        run: |
+          "$(go env GOPATH)/bin/apko" publish nextcloud/apko.yaml \
+            "$REGISTRY/$IMAGE/nextcloud-base:${{ github.sha }}"
+
+      - name: Fetch and verify the release
+        run: |
+          curl -fsSLO "https://download.nextcloud.com/server/releases/nextcloud-${NEXTCLOUD_VERSION}.tar.bz2"
+          echo "${NEXTCLOUD_SHA256}  nextcloud-${NEXTCLOUD_VERSION}.tar.bz2" | sha256sum -c -
+          mv "nextcloud-${NEXTCLOUD_VERSION}.tar.bz2" nextcloud/nextcloud.tar.bz2
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: nextcloud
+          push: true
+          build-args: |
+            BASE=${{ env.REGISTRY }}/${{ env.IMAGE }}/nextcloud-base:${{ github.sha }}
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE }}/nextcloud:${{ env.NEXTCLOUD_VERSION }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE }}/nextcloud:sha-${{ github.sha }}
