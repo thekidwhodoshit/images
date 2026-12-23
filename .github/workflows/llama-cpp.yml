@@ -15,9 +15,11 @@ on:
   workflow_dispatch:
 
 env:
-  # Set both for each release; the build refuses to run with the tag empty and
-  # the Dockerfile refuses a checkout that is not the pinned commit.
-  LLAMA_CPP_VERSION: "v1.2.0"
+  # llama.cpp PR #33774 (--kv-offload-sparse) is unmerged; the head commit is
+  # pinned and the Dockerfile refuses a checkout that is not that commit.
+  LLAMA_CPP_REF: "refs/pull/33774/head"
+  LLAMA_CPP_COMMIT: "786dc78b83bb66d69dc927458763d3e20db746c8"
+  LLAMA_CPP_LABEL: "pr33774-786dc78"
   REGISTRY: ghcr.io
   IMAGE: thekidwhodoshit/images
 
@@ -36,8 +38,8 @@ jobs:
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}"
 
-      - name: Require a release version
-        run: test -n "$LLAMA_CPP_VERSION" || { echo "LLAMA_CPP_VERSION is empty"; exit 1; }
+      - name: Require a pinned commit
+        run: test -n "$LLAMA_CPP_COMMIT" || { echo "LLAMA_CPP_COMMIT is empty"; exit 1; }
 
       - name: Log in to the registry
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login "$REGISTRY" -u "${{ github.actor }}" --password-stdin
@@ -49,8 +51,9 @@ jobs:
         run: |
           set -o pipefail
           docker buildx build --push \
-            --build-arg "LLAMA_CPP_VERSION=$LLAMA_CPP_VERSION" \
-            -t "$REGISTRY/$IMAGE/llama-cpp:$LLAMA_CPP_VERSION" \
+            --build-arg "LLAMA_CPP_REF=$LLAMA_CPP_REF" \
+            --build-arg "LLAMA_CPP_COMMIT=$LLAMA_CPP_COMMIT" \
+            -t "$REGISTRY/$IMAGE/llama-cpp:$LLAMA_CPP_LABEL" \
             -t "$REGISTRY/$IMAGE/llama-cpp:sha-$GITHUB_SHA" \
             llama-cpp 2>&1 | tee "$RUNNER_TEMP/build.log"
 

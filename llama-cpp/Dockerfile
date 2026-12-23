@@ -9,19 +9,25 @@
 
 ARG DEVEL_IMAGE=nvidia/cuda:12.8.1-devel-ubuntu24.04@sha256:520292dbb4f755fd360766059e62956e9379485d9e073bbd2f6e3c20c270ed66
 ARG RUNTIME_IMAGE=nvidia/cuda:12.8.1-runtime-ubuntu24.04@sha256:ebef3c171eeef0298e4eb2e4be843105edf3b8b0ac45e0b43acee358e8046867
-ARG LLAMA_CPP_VERSION=v1.2.0
-ARG LLAMA_CPP_COMMIT=7b923e60af99239b876f33c192b736623ab573cf
+# llama.cpp PR #33774 (--kv-offload-sparse) is not merged; the head of that PR
+# is what is built, by ref and by commit. The checkout is checked against the
+# commit, so a moved PR head fails the build instead of changing the image.
+ARG LLAMA_CPP_REF=refs/pull/33774/head
+ARG LLAMA_CPP_COMMIT=786dc78b83bb66d69dc927458763d3e20db746c8
 
 FROM ${DEVEL_IMAGE} AS build
 
-ARG LLAMA_CPP_VERSION
+ARG LLAMA_CPP_REF
 ARG LLAMA_CPP_COMMIT
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates git cmake ninja-build build-essential libcurl4-openssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
-RUN git clone --depth 1 --branch ${LLAMA_CPP_VERSION} https://github.com/ggml-org/llama.cpp /src \
+RUN git init -q /src \
+    && git -C /src remote add origin https://github.com/ggml-org/llama.cpp \
+    && git -C /src fetch --depth 1 origin "${LLAMA_CPP_REF}" \
+    && git -C /src checkout -q FETCH_HEAD \
     && test "$(git -C /src rev-parse HEAD)" = "${LLAMA_CPP_COMMIT}"
 
 # libggml-cuda.so records NEEDED libcuda.so.1, and the devel image carries only
