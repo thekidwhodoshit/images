@@ -24,6 +24,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN git clone --depth 1 --branch ${LLAMA_CPP_VERSION} https://github.com/ggml-org/llama.cpp /src \
     && test "$(git -C /src rev-parse HEAD)" = "${LLAMA_CPP_COMMIT}"
 
+# libggml-cuda.so records NEEDED libcuda.so.1, and the devel image carries only
+# the toolkit's stub libcuda.so under stubs/. Give the linker a libcuda.so.1 to
+# resolve against; the runtime image gets the real one from the host driver.
+RUN ln -s /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1 \
+    && ln -s /usr/local/cuda/lib64/stubs/libcuda.so.1 /usr/lib/x86_64-linux-gnu/libcuda.so.1
+
 RUN cmake -S /src -B /src/build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
       -DGGML_NATIVE=OFF \
