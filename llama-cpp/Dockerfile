@@ -50,8 +50,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends libcurl4t64 lib
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY --from=build /src/build/bin/llama-server /src/build/bin/llama-bench /app/
+# llama.cpp builds shared libraries into bin/ (libllama-server-impl.so,
+# libllama-common.so, libllama.so, libggml*.so); the binaries link them by
+# soname, so the whole directory ships and LD_LIBRARY_PATH points at it.
+COPY --from=build /src/build/bin/ /app/
 
-ENV LD_LIBRARY_PATH=/usr/local/cuda/lib64
+ENV LD_LIBRARY_PATH=/app:/usr/local/cuda/lib64
 EXPOSE 8080
 ENTRYPOINT ["/app/llama-server"]
