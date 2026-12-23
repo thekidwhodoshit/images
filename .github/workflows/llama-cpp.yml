@@ -1,0 +1,57 @@
+name: llama-cpp
+
+# Built here, not on compute-node0, because node0 has no CUDA toolkit and no
+# disk for one. The runner needs nvcc, not a GPU. The CPU flags and the sm_75
+# arch are pinned in the Dockerfile to the node's hardware, not the runner's.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "llama-cpp/**"
+      - ".github/workflows/llama-cpp.yml"
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+
+env:
+  # Set both for each release; the build refuses to run with the tag empty and
+  # the Dockerfile refuses a checkout that is not the pinned commit.
+  LLAMA_CPP_VERSION: "v1.2.0"
+  REGISTRY: ghcr.io
+  IMAGE: thekidwhodoshit/images
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@v5
+
+      # The runner image preloads Android SDK, Haskell, .NET and Swift; the
+      # CUDA devel image needs more than the 14 GB that is left without this.
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}"
+
+      - name: Require a release version
+        run: test -n "$LLAMA_CPP_VERSION" || { echo "LLAMA_CPP_VERSION is empty"; exit 1; }
+
+      - name: Log in to the registry
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login "$REGISTRY" -u "${{ github.actor }}" --password-stdin
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: llama-cpp
+          push: true
+          build-args: |
+            LLAMA_CPP_VERSION=${{ env.LLAMA_CPP_VERSION }}
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE }}/llama-cpp:${{ env.LLAMA_CPP_VERSION }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE }}/llama-cpp:sha-${{ github.sha }}

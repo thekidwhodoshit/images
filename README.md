@@ -16,6 +16,7 @@ nothing here is affiliated with the projects it builds.
 | Image | Base | Adds |
 |---|---|---|
 | `nextcloud` | a distroless PHP base | the Nextcloud release and the PHP extensions it needs |
+| `llama-cpp` | `nvidia/cuda:12.8.1-runtime-ubuntu24.04` | `llama-server` and `llama-bench` built for sm_75 with AVX and F16C only |
 
 Each row is one directory holding a `Dockerfile` and the inputs it needs.
 
