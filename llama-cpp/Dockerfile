@@ -1,0 +1,51 @@
+# Built by the workflow on GitHub Actions because compute-node0 has no CUDA
+# toolkit and no room for one. The devel image exists only in the build stage;
+# the published image is the CUDA runtime base plus the two binaries, which is
+# what a run on node0 needs - the driver comes from the host.
+#
+# Every ISA flag is pinned. GGML_NATIVE=OFF alone still selects the Haswell
+# baseline (AVX2, FMA, BMI2), and the Xeon E5-2697 v2 has SSE4.2, AVX and F16C
+# only - an AVX2 build dies with SIGILL there.
+
+ARG DEVEL_IMAGE=nvidia/cuda:12.8.1-devel-ubuntu24.04@sha256:520292dbb4f755fd360766059e62956e9379485d9e073bbd2f6e3c20c270ed66
+ARG RUNTIME_IMAGE=nvidia/cuda:12.8.1-runtime-ubuntu24.04@sha256:ebef3c171eeef0298e4eb2e4be843105edf3b8b0ac45e0b43acee358e8046867
+ARG LLAMA_CPP_VERSION=v1.2.0
+ARG LLAMA_CPP_COMMIT=7b923e60af99239b876f33c192b736623ab573cf
+
+FROM ${DEVEL_IMAGE} AS build
+
+ARG LLAMA_CPP_VERSION
+ARG LLAMA_CPP_COMMIT
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates git cmake ninja-build build-essential libcurl4-openssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN git clone --depth 1 --branch ${LLAMA_CPP_VERSION} https://github.com/ggml-org/llama.cpp /src \
+    && test "$(git -C /src rev-parse HEAD)" = "${LLAMA_CPP_COMMIT}"
+
+RUN cmake -S /src -B /src/build -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DGGML_NATIVE=OFF \
+      -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_F16C=ON \
+      -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_BMI2=OFF \
+      -DGGML_CPU_REPACK=ON \
+      -DGGML_CUDA=ON \
+      -DCMAKE_CUDA_ARCHITECTURES=75 \
+      -DGGML_CUDA_FA_QUANTS="f16-f16;q8_0-q8_0;q4_0-q4_0;q8_0-q4_0" \
+      -DGGML_CUDA_NCCL=OFF \
+      -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
+      -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+    && cmake --build /src/build -j"$(nproc)" --target llama-server llama-bench
+
+FROM ${RUNTIME_IMAGE}
+
+RUN apt-get update && apt-get install -y --no-install-recommends libcurl4t64 libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY --from=build /src/build/bin/llama-server /src/build/bin/llama-bench /app/
+
+ENV LD_LIBRARY_PATH=/usr/local/cuda/lib64
+EXPOSE 8080
+ENTRYPOINT ["/app/llama-server"]
