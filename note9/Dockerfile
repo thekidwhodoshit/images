@@ -10,7 +10,7 @@ ARG BASE=ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7
 FROM ${BASE} AS build
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates git curl cpio gzip python3 \
+      ca-certificates git curl bzip2 cpio gzip python3 \
       clang-18 lld-18 llvm-18 make bc bison flex libssl-dev libelf-dev \
       gcc-aarch64-linux-gnu libc6-dev-arm64-cross linux-libc-dev-arm64-cross \
       build-essential libncurses-dev \
@@ -23,6 +23,8 @@ ARG SHIM_COMMIT=369063717d68547cff57e6e9defc0dc7f428cf26
 ARG ROMRAM_REPO=https://github.com/dotcomdomain/crownlte-rom-ram
 ARG ROMRAM_COMMIT=d2989beb1e4e00faef2bd06fd1d75dc4b9f1586f
 ARG TWRP_SHA256=7ea8960e5c8df86f07c6d6b3f5b4ab6fa1c533cafd46cd4e2578d32867f154af
+ARG BUSYBOX_VERSION=1.38.0
+ARG BUSYBOX_SHA256=34f9ea6ff8636f2c9241153b9114eefa9e65674a45318ae1ef95bb5f31c53bb2
 
 WORKDIR /src
 
@@ -64,16 +66,28 @@ RUN mkdir -p /build /out \
  && KSRC=/src/kernel KO=/build /src/romram/build-dtb.sh \
       /src/kernel/arch/arm64/boot/dts/exynos/exynos9810-crownlte-romram-v23a-int14.dts /out/int14.dtb
 
-# Source-only diagnostic initramfs, extended with a framebuffer readout: /init
-# fills the screen and draws the previous boot's /sys/fs/pstore text, so a boot
-# is visible without USB. The font comes from the kernel's lib/fonts/font_8x8.c.
+# Static busybox for the shell initramfs, from busybox.net and pinned by
+# sha256; installed alongside /init in the same rootfs.
+RUN mkdir -p /src/busybox /tmp/rootfs && cd /src/busybox \
+ && curl -fsSLO "https://busybox.net/downloads/busybox-${BUSYBOX_VERSION}.tar.bz2" \
+ && echo "${BUSYBOX_SHA256}  busybox-${BUSYBOX_VERSION}.tar.bz2" | sha256sum -c - \
+ && tar -xjf "busybox-${BUSYBOX_VERSION}.tar.bz2" \
+ && make -C "busybox-${BUSYBOX_VERSION}" CROSS_COMPILE=aarch64-linux-gnu- defconfig \
+ && sed -i 's/^# CONFIG_STATIC is not set.*/CONFIG_STATIC=y/' "busybox-${BUSYBOX_VERSION}/.config" \
+ && make -C "busybox-${BUSYBOX_VERSION}" CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" \
+ && make -C "busybox-${BUSYBOX_VERSION}" CROSS_COMPILE=aarch64-linux-gnu- \
+      CONFIG_PREFIX=/tmp/rootfs install
+
+# Diagnostic initramfs: /init fills the screen and draws the previous boot's
+# /sys/fs/pstore text, so a boot is visible without USB, and once the gadget
+# binds it runs a root busybox shell on /dev/ttyGS0. The font comes from the
+# kernel's lib/fonts/font_8x8.c.
 COPY diag-init.c gen-font.py /src/
 RUN python3 /src/gen-font.py /src/kernel/lib/fonts/font_8x8.c /src/diag-font.h \
- && mkdir -p /tmp/rootfs \
  && aarch64-linux-gnu-gcc -static -Os -Wall -Wextra -Werror -I/src \
       /src/diag-init.c -o /tmp/rootfs/init \
  && chmod 0755 /tmp/rootfs/init \
- && touch -d @0 /tmp/rootfs/init /tmp/rootfs \
+ && find /tmp/rootfs -exec touch -h -d @0 {} + \
  && cd /tmp/rootfs \
  && find . -print0 | LC_ALL=C sort -z | cpio --null -o --format=newc --reproducible --owner=0:0 \
       | gzip -n > /out/diagnostic-initramfs.cpio.gz

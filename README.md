@@ -17,7 +17,7 @@ nothing here is affiliated with the projects it builds.
 |---|---|---|
 | `nextcloud` | a distroless PHP base | the Nextcloud release and the PHP extensions it needs |
 | `llama-cpp` | `nvidia/cuda:12.8.1-runtime-ubuntu24.04` | `llama-server` and `llama-bench` from llama.cpp PR #33774 (`--kv-offload-sparse`), built for sm_75 with AVX and F16C only |
-| `note9` | `ubuntu:24.04` | the Note 9 (SM-N960F, crownlte) Linux 6.12 build: `Image`, DTB, boot shim, diagnostic initramfs and a packed RECOVERY image |
+| `note9` | `ubuntu:24.04` | the Note 9 (SM-N960F, crownlte) Linux 6.12 build: `Image`, DTB, boot shim, diagnostic initramfs with a busybox shell and a packed RECOVERY image |
 
 Each row is one directory holding a `Dockerfile` and the inputs it needs.
 

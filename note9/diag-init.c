@@ -1,13 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Note 9 (crownlte) bring-up diagnostic init, v3: self-reporting on the screen.
+ * Note 9 (crownlte) bring-up diagnostic init, v5: screen readout and a shell.
  *
  * Derived from crownlte-linux-6.12 tools/crownlte/diagnostic-init.c (commit
- * a60aa3717): the same mounts, configfs CDC ACM gadget (1d6b:0104) and kmsg
- * feed. The framebuffer shows the boot state without USB: solid green once
- * /init runs, then pstore status and tail, the UDC list, the configfs result,
- * the gadget() return, and the usb-related kernel log lines. Never opens block
- * devices or mounts phone data.
+ * a60aa3717): the same mounts and configfs CDC ACM gadget (1d6b:0104). The
+ * framebuffer shows the boot state without USB: solid green once /init runs,
+ * then pstore status and tail, the UDC list, the configfs result, the gadget()
+ * return, and the usb-related kernel log lines. Once the gadget binds, /init
+ * runs a root busybox shell on /dev/ttyGS0 and respawns it if it exits. Never
+ * opens block devices or mounts phone data.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -24,7 +25,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
-#include <termios.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <linux/fb.h>
@@ -174,19 +175,31 @@ static size_t remember(const char *s, size_t n)
 	return discarded;
 }
 
-static int serial_open(void)
+static pid_t shell_spawn(void)
 {
-	struct termios tio;
-	int fd = open("/dev/ttyGS0", O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+	int fd = open("/dev/ttyGS0", O_RDWR | O_NOCTTY);
+	pid_t pid;
 
 	if (fd < 0)
 		return -1;
-	if (!tcgetattr(fd, &tio)) {
-		cfmakeraw(&tio);
-		tio.c_cflag |= CLOCAL | CREAD;
-		tcsetattr(fd, TCSANOW, &tio);
+	pid = fork();
+	if (pid == 0) {
+		setsid();
+		ioctl(fd, TIOCSCTTY, 0);
+		dup2(fd, 0);
+		dup2(fd, 1);
+		dup2(fd, 2);
+		if (fd > 2)
+			close(fd);
+		setenv("PATH", "/sbin:/usr/sbin:/bin:/usr/bin", 1);
+		setenv("HOME", "/", 1);
+		dprintf(1, "\r\nnote9 shell v5: root shell on ttyGS0\r\n");
+		execl("/bin/sh", "sh", "-i", NULL);
+		dprintf(2, "exec /bin/sh: %s\r\n", strerror(errno));
+		_exit(127);
 	}
-	return fd;
+	close(fd);
+	return pid;
 }
 
 /* ---- framebuffer readout ---- */
@@ -452,9 +465,9 @@ static void kmsg_show(void)
 
 int main(void)
 {
-	int console, reader, serial = -1, bound = 0, tried_gadget = 0;
-	unsigned int ticks = 0;
-	size_t sent = 0;
+	int console, reader, bound = 0, tried_gadget = 0;
+	pid_t shell = 0;
+	unsigned int ticks = 0, shell_wait = 0;
 	char record[8192];
 	struct utsname uts;
 	const struct timespec delay = { .tv_sec = 0, .tv_nsec = 100000000 };
@@ -479,7 +492,7 @@ int main(void)
 	fb_fill(FB_COLOUR_BG);
 	text_reset();
 	if (!uname(&uts))
-		text_printf("note9 diag v4: %s\n", uts.release);
+		text_printf("note9 shell v5: %s\n", uts.release);
 	text_puts("green = /init alive\n");
 	pstore_show();
 	udc_show();
@@ -508,8 +521,6 @@ int main(void)
 		kmsg_show();
 	}
 	for (;;) {
-		ssize_t n;
-
 		if (!bound && ticks % 10 == 0) {
 			int r = gadget();
 
@@ -520,34 +531,31 @@ int main(void)
 			}
 			bound = r == 0;
 		}
-		if (serial < 0 && bound && ticks % 10 == 0) {
-			serial = serial_open();
-			sent = 0;
-		}
-		/* Limit work so USB retries and heartbeats remain responsive. */
-		for (int i = 0; i < 64 && reader >= 0; i++) {
-			n = read(reader, record, sizeof(record));
-			if (n > 0) {
-				size_t dropped = remember(record, (size_t)n);
-				sent = sent > dropped ? sent - dropped : 0;
-			} else if (n < 0 && errno == EPIPE) {
-				continue;
+		if (bound && shell == 0 && ticks >= shell_wait && ticks % 10 == 0) {
+			pid_t p = shell_spawn();
+
+			if (p > 0) {
+				shell = p;
+				announce("shell pid %d on ttyGS0", p);
+				text_printf("shell: pid %d on ttyGS0\n", p);
 			} else {
-				break;
+				shell_wait = ticks + 10;
+				announce("shell spawn: %s", strerror(errno));
 			}
 		}
-		if (serial >= 0 && sent < history_len) {
-			n = write(serial, history + sent, history_len - sent);
-			if (n > 0)
-				sent += (size_t)n;
-			else if (n < 0 && errno != EAGAIN && errno != EINTR) {
-				close(serial);
-				serial = -1;
+		if (shell > 0) {
+			int st;
+
+			if (waitpid(shell, &st, WNOHANG) == shell) {
+				announce("shell pid %d exited (status %d), respawning",
+					 shell, st);
+				shell = 0;
+				shell_wait = ticks + 20;
 			}
 		}
 		if (ticks % 150 == 0)
-			announce("alive %us, USB=%s, cached log bytes=%zu",
-				 ticks / 10, bound ? "bound" : "no UDC", history_len);
+			announce("alive %us, USB=%s, shell=%d",
+				 ticks / 10, bound ? "bound" : "no UDC", (int)shell);
 		ticks++;
 		nanosleep(&delay, NULL);
 	}
