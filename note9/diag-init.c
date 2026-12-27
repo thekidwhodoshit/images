@@ -71,6 +71,13 @@ static void mk(const char *path)
 		announce("mkdir %s: %s", path, strerror(errno));
 }
 
+static char GS[600] = "start";
+
+static void gs_set(const char *path)
+{
+	snprintf(GS, sizeof(GS), "%s", path);
+}
+
 static int gadget(void)
 {
 	const char *base = "/sys/kernel/config/usb_gadget/crownlte_diag";
@@ -78,6 +85,7 @@ static int gadget(void)
 	DIR *udcs;
 	char name[256] = {0}, path[512];
 
+	gs_set("/sys/class/udc");
 	udcs = opendir("/sys/class/udc");
 	if (!udcs)
 		return -ENODEV;
@@ -90,9 +98,11 @@ static int gadget(void)
 	closedir(udcs);
 	if (!name[0])
 		return -ENODEV;
+	gs_set(base);
 	mk(base);
 #define SET(attr, value) do { \
 	snprintf(path, sizeof(path), "%s/%s", base, attr); \
+	gs_set(path); \
 	int err = put(path, value); \
 	if (err) { announce("gadget %s failed: %d", attr, err); return err; } \
 } while (0)
@@ -110,10 +120,17 @@ static int gadget(void)
 	SET("configs/c.1/strings/0x409/configuration", "Read-only diagnostic logs");
 	SET("configs/c.1/MaxPower", "100");
 	mk("/sys/kernel/config/usb_gadget/crownlte_diag/functions/acm.usb0");
-	if (symlink("../../functions/acm.usb0",
-		    "/sys/kernel/config/usb_gadget/crownlte_diag/configs/c.1/acm.usb0")
-	    && errno != EEXIST)
-		return -errno;
+	{
+		char tpath[512], lpath[512];
+
+		/* configfs resolves a symlink target with kern_path() against the
+		 * caller's cwd, so this must be the absolute path. */
+		snprintf(tpath, sizeof(tpath), "%s/functions/acm.usb0", base);
+		snprintf(lpath, sizeof(lpath), "%s/configs/c.1/acm.usb0", base);
+		gs_set(tpath);
+		if (symlink(tpath, lpath) && errno != EEXIST)
+			return -errno;
+	}
 	SET("UDC", name);
 #undef SET
 	announce("CDC ACM bound to %s; no ADB daemon or block access", name);
@@ -397,10 +414,10 @@ static int kw_match(const char *line)
 static void kmsg_show(void)
 {
 	size_t i = 0, start = 0;
-	int shown = 0;
+	static char keep[26][400];
+	int n = 0, from, j;
 
-	text_puts("== kmsg ==\n");
-	while (i <= history_len && shown < 26) {
+	while (i <= history_len) {
 		if (i == history_len || history[i] == '\n') {
 			size_t len = i - start;
 
@@ -413,17 +430,24 @@ static void kmsg_show(void)
 				m = strchr(line, ';');
 				m = m ? m + 1 : line;
 				if (kw_match(m)) {
-					text_puts(m);
-					text_putc('\n');
-					shown++;
+					snprintf(keep[n % 26], sizeof(keep[0]), "%s", m);
+					n++;
 				}
 			}
 			start = i + 1;
 		}
 		i++;
 	}
-	if (!shown)
+	text_puts("== kmsg tail ==\n");
+	if (!n) {
 		text_puts("(no matching lines)\n");
+		return;
+	}
+	from = n > 26 ? n - 26 : 0;
+	for (j = from; j < n; j++) {
+		text_puts(keep[j % 26]);
+		text_putc('\n');
+	}
 }
 
 int main(void)
@@ -455,7 +479,7 @@ int main(void)
 	fb_fill(FB_COLOUR_BG);
 	text_reset();
 	if (!uname(&uts))
-		text_printf("note9 diag v3: %s\n", uts.release);
+		text_printf("note9 diag v4: %s\n", uts.release);
 	text_puts("green = /init alive\n");
 	pstore_show();
 	udc_show();
@@ -491,8 +515,8 @@ int main(void)
 
 			if (!tried_gadget) {
 				tried_gadget = 1;
-				text_printf("gadget: rc=%d (%s)\n", r,
-					    r ? strerror(-r) : "bound");
+				text_printf("gadget: rc=%d (%s) at %s\n", r,
+					    r ? strerror(-r) : "bound", GS);
 			}
 			bound = r == 0;
 		}
