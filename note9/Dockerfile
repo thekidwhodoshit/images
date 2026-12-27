@@ -12,7 +12,7 @@ FROM ${BASE} AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates git curl cpio gzip python3 \
       clang-18 lld-18 llvm-18 make bc bison flex libssl-dev libelf-dev \
-      gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+      gcc-aarch64-linux-gnu libc6-dev-arm64-cross build-essential libncurses-dev \
     && rm -rf /var/lib/apt/lists/*
 
 ARG KERNEL_REPO=https://github.com/dotcomdomain/crownlte-linux-6.12
@@ -73,16 +73,18 @@ RUN mkdir -p /tmp/rootfs \
  && find . -print0 | LC_ALL=C sort -z | cpio --null -o --format=newc --reproducible --owner=0:0 \
       | gzip -n > /out/diagnostic-initramfs.cpio.gz
 
-# uniLoader-based boot shim with Image, DTB and ramdisk embedded.
-RUN mkdir -p /src/shim/blob /src/shim-out \
+# uniLoader-based boot shim with Image, DTB and ramdisk embedded. Built in-tree:
+# with O= the linker script's arch/aarch64 directory does not exist in the
+# output dir, and the repo's own build-shim.sh builds in-tree for that reason.
+RUN mkdir -p /src/shim/blob \
  && cp /out/Image /src/shim/blob/Image \
  && cp /out/int14.dtb /src/shim/blob/dtb \
  && cp /out/diagnostic-initramfs.cpio.gz /src/shim/blob/ramdisk \
- && cp /src/shim/configs/crownlte-romram.config /src/shim-out/.config \
- && make -C /src/shim O=/src/shim-out ARCH=aarch64 CROSS_COMPILE=aarch64-linux-gnu- \
+ && cp /src/shim/configs/crownlte-romram.config /src/shim/.config \
+ && make -C /src/shim ARCH=aarch64 CROSS_COMPILE=aarch64-linux-gnu- \
       CFLAGS_KERNEL=-Werror KERNEL_PATH=/src/shim/blob/Image DT_PATH=/src/shim/blob/dtb \
       RAMDISK_PATH=/src/shim/blob/ramdisk -j1 \
- && cp /src/shim-out/uniLoader /out/uniLoader
+ && cp /src/shim/uniLoader /out/uniLoader
 
 COPY pack_recovery.py /src/pack_recovery.py
 RUN python3 /src/pack_recovery.py /src/twrp/twrp.img /out/uniLoader /out/recovery.img \
