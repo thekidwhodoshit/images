@@ -12,7 +12,8 @@ FROM ${BASE} AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates git curl cpio gzip python3 \
       clang-18 lld-18 llvm-18 make bc bison flex libssl-dev libelf-dev \
-      gcc-aarch64-linux-gnu libc6-dev-arm64-cross build-essential libncurses-dev \
+      gcc-aarch64-linux-gnu libc6-dev-arm64-cross linux-libc-dev-arm64-cross \
+      build-essential libncurses-dev \
     && rm -rf /var/lib/apt/lists/*
 
 ARG KERNEL_REPO=https://github.com/dotcomdomain/crownlte-linux-6.12
@@ -63,10 +64,14 @@ RUN mkdir -p /build /out \
  && KSRC=/src/kernel KO=/build /src/romram/build-dtb.sh \
       /src/kernel/arch/arm64/boot/dts/exynos/exynos9810-crownlte-romram-v23a-int14.dts /out/int14.dtb
 
-# Source-only diagnostic initramfs: /init only, no shell, no block access.
-RUN mkdir -p /tmp/rootfs \
- && aarch64-linux-gnu-gcc -static -Os -Wall -Wextra -Werror \
-      /src/kernel/tools/crownlte/diagnostic-init.c -o /tmp/rootfs/init \
+# Source-only diagnostic initramfs, extended with a framebuffer readout: /init
+# fills the screen and draws the previous boot's /sys/fs/pstore text, so a boot
+# is visible without USB. The font comes from the kernel's lib/fonts/font_8x8.c.
+COPY diag-init.c gen-font.py /src/
+RUN python3 /src/gen-font.py /src/kernel/lib/fonts/font_8x8.c /src/diag-font.h \
+ && mkdir -p /tmp/rootfs \
+ && aarch64-linux-gnu-gcc -static -Os -Wall -Wextra -Werror -I/src \
+      /src/diag-init.c -o /tmp/rootfs/init \
  && chmod 0755 /tmp/rootfs/init \
  && touch -d @0 /tmp/rootfs/init /tmp/rootfs \
  && cd /tmp/rootfs \
