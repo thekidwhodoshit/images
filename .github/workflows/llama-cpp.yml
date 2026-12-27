@@ -19,7 +19,11 @@ env:
   # pinned and the Dockerfile refuses a checkout that is not that commit.
   LLAMA_CPP_REF: "refs/pull/33774/head"
   LLAMA_CPP_COMMIT: "786dc78b83bb66d69dc927458763d3e20db746c8"
-  LLAMA_CPP_LABEL: "pr33774-786dc78"
+  LLAMA_CPP_LABEL: "lptune-1.4.0-pr33774-786dc78"
+  # LPTune v1.4.0 patches the llama.cpp tree and adds the --lptune flags;
+  # tag and commit pinned like the PR head above.
+  LPTUNE_TAG: "lptune-v1.4.0"
+  LPTUNE_COMMIT: "f0db09c5dafe9c2a40d0a20521b86be27f359daf"
   REGISTRY: ghcr.io
   IMAGE: thekidwhodoshit/images
 
@@ -39,7 +43,9 @@ jobs:
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}"
 
       - name: Require a pinned commit
-        run: test -n "$LLAMA_CPP_COMMIT" || { echo "LLAMA_CPP_COMMIT is empty"; exit 1; }
+        run: |
+          test -n "$LLAMA_CPP_COMMIT" || { echo "LLAMA_CPP_COMMIT is empty"; exit 1; }
+          test -n "$LPTUNE_COMMIT" || { echo "LPTUNE_COMMIT is empty"; exit 1; }
 
       - name: Log in to the registry
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login "$REGISTRY" -u "${{ github.actor }}" --password-stdin
@@ -53,6 +59,8 @@ jobs:
           docker buildx build --push \
             --build-arg "LLAMA_CPP_REF=$LLAMA_CPP_REF" \
             --build-arg "LLAMA_CPP_COMMIT=$LLAMA_CPP_COMMIT" \
+            --build-arg "LPTUNE_TAG=$LPTUNE_TAG" \
+            --build-arg "LPTUNE_COMMIT=$LPTUNE_COMMIT" \
             -t "$REGISTRY/$IMAGE/llama-cpp:$LLAMA_CPP_LABEL" \
             -t "$REGISTRY/$IMAGE/llama-cpp:sha-$GITHUB_SHA" \
             llama-cpp 2>&1 | tee "$RUNNER_TEMP/build.log"

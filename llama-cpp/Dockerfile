@@ -14,14 +14,22 @@ ARG RUNTIME_IMAGE=nvidia/cuda:12.8.1-runtime-ubuntu24.04@sha256:ebef3c171eeef029
 # commit, so a moved PR head fails the build instead of changing the image.
 ARG LLAMA_CPP_REF=refs/pull/33774/head
 ARG LLAMA_CPP_COMMIT=786dc78b83bb66d69dc927458763d3e20db746c8
+# LPTune v1.4.0 (latentport/latentport) patches a pinned llama.cpp tree in
+# place and adds the --lptune flags; fetched by tag, checked against the
+# commit, and its patch.py refuses a tree whose anchors do not match.
+ARG LPTUNE_TAG=lptune-v1.4.0
+ARG LPTUNE_COMMIT=f0db09c5dafe9c2a40d0a20521b86be27f359daf
 
 FROM ${DEVEL_IMAGE} AS build
 
 ARG LLAMA_CPP_REF
 ARG LLAMA_CPP_COMMIT
+ARG LPTUNE_TAG
+ARG LPTUNE_COMMIT
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates git cmake ninja-build build-essential libcurl4-openssl-dev \
+      python3 libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
 RUN git init -q /src \
@@ -29,6 +37,17 @@ RUN git init -q /src \
     && git -C /src fetch --depth 1 origin "${LLAMA_CPP_REF}" \
     && git -C /src checkout -q FETCH_HEAD \
     && test "$(git -C /src rev-parse HEAD)" = "${LLAMA_CPP_COMMIT}"
+
+# LPTune rewrites tools/server sources, tools/server/CMakeLists.txt and two
+# ggml-cuda files, and copies lptune.cpp/.cu/.h into tools/server. patch.py
+# matches exact anchors, so a tree that has drifted fails the build. Its CMake
+# links OpenSSL::Crypto, and patch.py is Python.
+RUN git init -q /lptune \
+    && git -C /lptune remote add origin https://github.com/LatentPort/latentport \
+    && git -C /lptune fetch --depth 1 origin "refs/tags/${LPTUNE_TAG}" \
+    && git -C /lptune checkout -q FETCH_HEAD \
+    && test "$(git -C /lptune rev-parse HEAD)" = "${LPTUNE_COMMIT}" \
+    && python3 /lptune/integrations/llama.cpp/patch.py /src
 
 # libggml-cuda.so records NEEDED libcuda.so.1, and the devel image carries only
 # the toolkit's stub libcuda.so under stubs/. Give the linker a libcuda.so.1 to
