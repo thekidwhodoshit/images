@@ -57,6 +57,7 @@ RUN ln -s /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/lib
 
 RUN cmake -S /src -B /src/build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
       -DGGML_NATIVE=OFF \
       -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_F16C=ON \
       -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_BMI2=OFF \
