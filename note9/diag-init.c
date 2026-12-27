@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Note 9 (crownlte) bring-up diagnostic init, v2: framebuffer readout.
+ * Note 9 (crownlte) bring-up diagnostic init, v3: self-reporting on the screen.
  *
  * Derived from crownlte-linux-6.12 tools/crownlte/diagnostic-init.c (commit
  * a60aa3717): the same mounts, configfs CDC ACM gadget (1d6b:0104) and kmsg
- * feed. Added: as soon as /init runs the screen is filled a solid colour and
- * the previous boot's /sys/fs/pstore text is drawn over it, so a boot is
- * visible without USB. Never opens block devices or mounts phone data.
+ * feed. The framebuffer shows the boot state without USB: solid green once
+ * /init runs, then pstore status and tail, the UDC list, the configfs result,
+ * the gadget() return, and the usb-related kernel log lines. Never opens block
+ * devices or mounts phone data.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -178,6 +179,8 @@ static int serial_open(void)
 #define TX_SCALE	2
 #define TX_W		(8 * TX_SCALE)
 #define TX_H		(8 * TX_SCALE)
+#define TX_X0		64
+#define TX_Y0		64
 
 static struct {
 	int fd;
@@ -212,8 +215,8 @@ static void fb_open_fb(void)
 	FB.yres = var.yres;
 	FB.stride = fix.line_length;
 	FB.bpp = var.bits_per_pixel;
-	FB.cols = FB.xres / TX_W;
-	FB.rows = FB.yres / TX_H;
+	FB.cols = (FB.xres - TX_X0) / TX_W;
+	FB.rows = (FB.yres - TX_Y0) / TX_H;
 	m = mmap(NULL, fix.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, FB.fd, 0);
 	if (m == MAP_FAILED) {
 		announce("fb: mmap: %s", strerror(errno));
@@ -276,8 +279,8 @@ static void text_putc(unsigned char c)
 				continue;
 			for (by = 0; by < TX_SCALE; by++)
 				for (bx = 0; bx < TX_SCALE; bx++)
-					fb_put(TX_CUR_COL * TX_W + gx * TX_SCALE + bx,
-					       TX_CUR_ROW * TX_H + gy * TX_SCALE + by,
+					fb_put(TX_X0 + TX_CUR_COL * TX_W + gx * TX_SCALE + bx,
+					       TX_Y0 + TX_CUR_ROW * TX_H + gy * TX_SCALE + by,
 					       FB_COLOUR_FG);
 		}
 	}
@@ -306,14 +309,22 @@ static void pstore_show(void)
 	DIR *d;
 	struct dirent *de;
 	static char buf[16384];
-	int entries = 0;
+	int files = 0;
 
-	text_reset();
 	d = opendir("/sys/fs/pstore");
 	if (!d) {
 		text_printf("pstore: opendir: %s\n", strerror(errno));
 		return;
 	}
+	while ((de = readdir(d)))
+		if (de->d_name[0] != '.')
+			files++;
+	text_printf("pstore: %d files\n", files);
+	if (!files) {
+		closedir(d);
+		return;
+	}
+	rewinddir(d);
 	while ((de = readdir(d))) {
 		char path[300];
 		int fd;
@@ -329,21 +340,95 @@ static void pstore_show(void)
 		close(fd);
 		if (n <= 0)
 			continue;
-		entries++;
-		text_printf("== %s, %zd bytes (tail) ==\n", de->d_name, n);
-		start = n > 3500 ? n - 3500 : 0;
+		text_printf("== %s %zd bytes (tail) ==\n", de->d_name, n);
+		start = n > 1200 ? n - 1200 : 0;
 		for (i = start; i < n; i++)
 			text_putc((unsigned char)buf[i]);
 		text_putc('\n');
+		break;
 	}
 	closedir(d);
-	if (!entries)
-		text_printf("pstore: no entries\n");
+}
+
+static void udc_show(void)
+{
+	DIR *d;
+	struct dirent *de;
+	int n = 0;
+
+	text_puts("udc: ");
+	d = opendir("/sys/class/udc");
+	if (!d) {
+		text_printf("opendir: %s\n", strerror(errno));
+		return;
+	}
+	while ((de = readdir(d))) {
+		if (de->d_name[0] == '.')
+			continue;
+		text_printf("%s ", de->d_name);
+		n++;
+	}
+	closedir(d);
+	if (!n)
+		text_puts("EMPTY");
+	text_putc('\n');
+}
+
+static int kw_match(const char *line)
+{
+	char low[400];
+	size_t i;
+	static const char *const words[] = {
+		"usb", "dwc3", "udc", "phy", "configfs", "muic", "typec",
+		"max77705", "gadget", "error", "fail", "exynos9810", "crownlte"
+	};
+
+	for (i = 0; line[i] && i < sizeof(low) - 1; i++) {
+		char c = line[i];
+		low[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+	}
+	low[i] = 0;
+	for (i = 0; i < sizeof(words) / sizeof(words[0]); i++)
+		if (strstr(low, words[i]))
+			return 1;
+	return 0;
+}
+
+static void kmsg_show(void)
+{
+	size_t i = 0, start = 0;
+	int shown = 0;
+
+	text_puts("== kmsg ==\n");
+	while (i <= history_len && shown < 26) {
+		if (i == history_len || history[i] == '\n') {
+			size_t len = i - start;
+
+			if (len > 0 && len < 390) {
+				char line[400];
+				char *m;
+
+				memcpy(line, history + start, len);
+				line[len] = 0;
+				m = strchr(line, ';');
+				m = m ? m + 1 : line;
+				if (kw_match(m)) {
+					text_puts(m);
+					text_putc('\n');
+					shown++;
+				}
+			}
+			start = i + 1;
+		}
+		i++;
+	}
+	if (!shown)
+		text_puts("(no matching lines)\n");
 }
 
 int main(void)
 {
-	int console, reader, serial = -1, bound = 0;
+	int console, reader, serial = -1, bound = 0, tried_gadget = 0;
 	unsigned int ticks = 0;
 	size_t sent = 0;
 	char record[8192];
@@ -370,22 +455,47 @@ int main(void)
 	fb_fill(FB_COLOUR_BG);
 	text_reset();
 	if (!uname(&uts))
-		text_printf("note9 diag v2: %s\n", uts.release);
-	text_puts("init running; green = /init alive; text = pstore tail\n");
+		text_printf("note9 diag v3: %s\n", uts.release);
+	text_puts("green = /init alive\n");
 	pstore_show();
+	udc_show();
 
 	mk("/sys/kernel/config");
 	if (mount("configfs", "/sys/kernel/config", "configfs",
-		  MS_NOSUID | MS_NOEXEC | MS_NODEV, NULL) && errno != EBUSY)
+		  MS_NOSUID | MS_NOEXEC | MS_NODEV, NULL) && errno != EBUSY) {
 		announce("configfs mount: %s", strerror(errno));
+		text_printf("configfs: mount failed: %s\n", strerror(errno));
+	} else {
+		text_puts("configfs: mounted\n");
+	}
+
 	reader = open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-	if (reader < 0)
+	if (reader < 0) {
 		announce("kernel log reader: %s", strerror(errno));
+		text_printf("kmsg open: %s\n", strerror(errno));
+	} else {
+		for (int i = 0; i < 400; i++) {
+			ssize_t n = read(reader, record, sizeof(record));
+			if (n > 0)
+				remember(record, (size_t)n);
+			else
+				break;
+		}
+		kmsg_show();
+	}
 	for (;;) {
 		ssize_t n;
 
-		if (!bound && ticks % 10 == 0)
-			bound = gadget() == 0;
+		if (!bound && ticks % 10 == 0) {
+			int r = gadget();
+
+			if (!tried_gadget) {
+				tried_gadget = 1;
+				text_printf("gadget: rc=%d (%s)\n", r,
+					    r ? strerror(-r) : "bound");
+			}
+			bound = r == 0;
+		}
 		if (serial < 0 && bound && ticks % 10 == 0) {
 			serial = serial_open();
 			sent = 0;
