@@ -544,7 +544,7 @@ int main(void)
 			}
 		}
 		if (shell > 0) {
-			int st;
+			int st = 0;
 
 			if (waitpid(shell, &st, WNOHANG) == shell) {
 				announce("shell pid %d exited (status %d), respawning",

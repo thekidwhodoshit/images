@@ -67,13 +67,15 @@ RUN mkdir -p /build /out \
       /src/kernel/arch/arm64/boot/dts/exynos/exynos9810-crownlte-romram-v23a-int14.dts /out/int14.dtb
 
 # Static busybox for the shell initramfs, from busybox.net and pinned by
-# sha256; installed alongside /init in the same rootfs.
+# sha256; installed alongside /init in the same rootfs. CONFIG_TC is off
+# because the tc applet uses the CBQ uapi the 6.12 headers no longer carry.
 RUN mkdir -p /src/busybox /tmp/rootfs && cd /src/busybox \
  && curl -fsSLO "https://busybox.net/downloads/busybox-${BUSYBOX_VERSION}.tar.bz2" \
  && echo "${BUSYBOX_SHA256}  busybox-${BUSYBOX_VERSION}.tar.bz2" | sha256sum -c - \
  && tar -xjf "busybox-${BUSYBOX_VERSION}.tar.bz2" \
  && make -C "busybox-${BUSYBOX_VERSION}" CROSS_COMPILE=aarch64-linux-gnu- defconfig \
- && sed -i 's/^# CONFIG_STATIC is not set.*/CONFIG_STATIC=y/' "busybox-${BUSYBOX_VERSION}/.config" \
+ && sed -i -e 's/^# CONFIG_STATIC is not set.*/CONFIG_STATIC=y/' \
+      -e 's/^CONFIG_TC=y.*/# CONFIG_TC is not set/' "busybox-${BUSYBOX_VERSION}/.config" \
  && make -C "busybox-${BUSYBOX_VERSION}" CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" \
  && make -C "busybox-${BUSYBOX_VERSION}" CROSS_COMPILE=aarch64-linux-gnu- \
       CONFIG_PREFIX=/tmp/rootfs install
