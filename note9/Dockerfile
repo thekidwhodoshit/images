@@ -12,7 +12,7 @@ FROM ${BASE} AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates git curl cpio gzip python3 \
       clang-18 lld-18 llvm-18 make bc bison flex libssl-dev libelf-dev \
-      gcc-aarch64-linux-gnu \
+      gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
     && rm -rf /var/lib/apt/lists/*
 
 ARG KERNEL_REPO=https://github.com/dotcomdomain/crownlte-linux-6.12
