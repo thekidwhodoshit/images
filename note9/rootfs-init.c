@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 static int kmsg = -1;
+static int tty = -1;
 
 static void say(const char *fmt, ...)
 {
@@ -35,8 +36,55 @@ static void say(const char *fmt, ...)
 	if ((size_t)n >= sizeof(buf))
 		n = (int)sizeof(buf) - 1;
 	dprintf(STDOUT_FILENO, "note9-init: %s\n", buf);
+	if (tty >= 0)
+		dprintf(tty, "note9-init: %s\n", buf);
 	if (kmsg >= 0)
 		dprintf(kmsg, "<6>note9-init: %s\n", buf);
+}
+
+static void dump_pstore(void)
+{
+	DIR *d = opendir("/sys/fs/pstore");
+	struct dirent *de;
+	char buf[4096];
+
+	if (!d)
+		return;
+	while ((de = readdir(d))) {
+		char path[340];
+		int fd;
+		ssize_t n;
+
+		if (de->d_name[0] == '.')
+			continue;
+		snprintf(path, sizeof(path), "/sys/fs/pstore/%s", de->d_name);
+		fd = open(path, O_RDONLY | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		say("pstore %s: begin", de->d_name);
+		while ((n = read(fd, buf, sizeof(buf))) > 0) {
+			ssize_t off = 0;
+
+			while (off < n) {
+				ssize_t w = write(STDOUT_FILENO, buf + off, (size_t)(n - off));
+				if (w <= 0)
+					break;
+				off += w;
+			}
+			if (tty >= 0) {
+				off = 0;
+				while (off < n) {
+					ssize_t w = write(tty, buf + off, (size_t)(n - off));
+					if (w <= 0)
+						break;
+					off += w;
+				}
+			}
+		}
+		close(fd);
+		say("pstore %s: end", de->d_name);
+	}
+	closedir(d);
 }
 
 static int put(const char *path, const char *value)
@@ -145,6 +193,9 @@ int main(void)
 		else
 			say("gadget: bound");
 	}
+	tty = open("/dev/ttyGS0", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+	say("ttyGS0: %s", tty >= 0 ? "open" : strerror(errno));
+	dump_pstore();
 
 	say("exec /sbin/init");
 	execl("/sbin/init", "init", NULL);

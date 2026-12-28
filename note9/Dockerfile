@@ -74,17 +74,10 @@ RUN mkdir -p /src/twrp && cd /src/twrp \
  && rm -f jar
 
 # Kernel Image, out of tree (the Mali driver does not build with O= inside the
-# tree). VT and the framebuffer console are turned on so the panel shows the
-# kernel log, and console=tty0 goes into the bootargs. The DTB comes from
-# crownlte-rom-ram's build-dtb.sh with the kernel's own dtc.
+# tree). The DTB comes from crownlte-rom-ram's build-dtb.sh with the kernel's
+# own dtc.
 RUN mkdir -p /build /out \
  && cp /src/kernel/arch/arm64/configs/crownlte-int14.config /build/.config \
- && cd /build \
- && /src/kernel/scripts/config -e VT -e VT_CONSOLE -e FRAMEBUFFER_CONSOLE \
-      -d FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER \
- && cd /src \
- && sed -i 's/bootargs = "panic=30 ro sched_verbose no_console_suspend"/bootargs = "console=tty0 panic=30 ro sched_verbose no_console_suspend"/' \
-      /src/kernel/arch/arm64/boot/dts/exynos/exynos9810-crownlte-romram-v23a-int12.dts \
  && make -C /src/kernel O=/build ARCH=arm64 LLVM=-18 olddefconfig \
  && make -C /src/kernel O=/build ARCH=arm64 LLVM=-18 -j"$(nproc)" Image \
  && cp /build/arch/arm64/boot/Image /out/Image \
