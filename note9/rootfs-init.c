@@ -2,22 +2,19 @@
 /*
  * Note 9 (crownlte) initramfs init for the Debian userland.
  *
- * Mounts devtmpfs, proc and sysfs, clears the framebuffer so the panel stays
- * black, binds the composite CDC NCM + ACM gadget (1d6b:0104) so usb0 and
- * the USB serial port exist, logs to kmsg and the serial port only, then
- * execs systemd as PID 1.
+ * Mounts devtmpfs, proc and sysfs, binds the composite CDC NCM + ACM gadget
+ * (1d6b:0104) so usb0 and the USB serial port exist, logs its steps to the
+ * console (framebuffer console on the panel), kmsg and ttyGS0, then execs
+ * systemd as PID 1.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/fb.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
-#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -41,6 +38,7 @@ static void say(const char *fmt, ...)
 		n = (int)sizeof(buf) - 1;
 	if (kmsg >= 0)
 		dprintf(kmsg, "<6>note9-init: %s\n", buf);
+	dprintf(STDOUT_FILENO, "note9-init: %s\n", buf);
 	if (tty >= 0)
 		dprintf(tty, "note9-init: %s\n", buf);
 }
@@ -53,10 +51,6 @@ static void dump_pstore(void)
 
 	if (!d)
 		return;
-	if (tty < 0) {
-		closedir(d);
-		return;
-	}
 	while ((de = readdir(d))) {
 		char path[340];
 		int fd;
@@ -73,10 +67,19 @@ static void dump_pstore(void)
 			ssize_t off = 0;
 
 			while (off < n) {
-				ssize_t w = write(tty, buf + off, (size_t)(n - off));
+				ssize_t w = write(STDOUT_FILENO, buf + off, (size_t)(n - off));
 				if (w <= 0)
 					break;
 				off += w;
+			}
+			if (tty >= 0) {
+				off = 0;
+				while (off < n) {
+					ssize_t w = write(tty, buf + off, (size_t)(n - off));
+					if (w <= 0)
+						break;
+					off += w;
+				}
 			}
 		}
 		close(fd);
@@ -101,37 +104,6 @@ static void mk(const char *path)
 {
 	if (mkdir(path, 0755) && errno != EEXIST)
 		say("mkdir %s: %s", path, strerror(errno));
-}
-
-/* Clear the bootloader framebuffer so the panel is black, not a log. */
-static void blank_fb(void)
-{
-	struct fb_fix_screeninfo fix;
-	struct fb_var_screeninfo var;
-	void *mem;
-	int fd;
-
-	fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
-	if (fd < 0) {
-		say("fb0: open: %s", strerror(errno));
-		return;
-	}
-	if (ioctl(fd, FBIOGET_FSCREENINFO, &fix) ||
-	    ioctl(fd, FBIOGET_VSCREENINFO, &var)) {
-		say("fb0: ioctl: %s", strerror(errno));
-		close(fd);
-		return;
-	}
-	mem = mmap(NULL, fix.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-	if (mem == MAP_FAILED) {
-		say("fb0: mmap: %s", strerror(errno));
-		close(fd);
-		return;
-	}
-	memset(mem, 0, fix.smem_len);
-	munmap(mem, fix.smem_len);
-	say("fb0: cleared %ux%u %u bpp", var.xres, var.yres, var.bits_per_pixel);
-	close(fd);
 }
 
 static int linkf(const char *base, const char *func)
@@ -244,7 +216,7 @@ static int gadget(void)
 
 int main(void)
 {
-	int r;
+	int console, r;
 
 	mk("/proc"); mk("/sys"); mk("/dev"); mk("/run"); mk("/tmp");
 	if (mount("devtmpfs", "/dev", "devtmpfs", MS_NOSUID, "mode=0755") && errno != EBUSY)
@@ -254,9 +226,16 @@ int main(void)
 	if (mount("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NOEXEC | MS_NODEV, NULL) && errno != EBUSY)
 		say("sysfs mount failed");
 
+	console = open("/dev/console", O_RDWR | O_NOCTTY);
+	if (console >= 0) {
+		dup2(console, 0);
+		dup2(console, 1);
+		dup2(console, 2);
+		if (console > 2)
+			close(console);
+	}
 	kmsg = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
 	say("initramfs: starting");
-	blank_fb();
 
 	mk("/sys/kernel/config");
 	if (mount("configfs", "/sys/kernel/config", "configfs",
