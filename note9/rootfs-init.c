@@ -2,18 +2,22 @@
 /*
  * Note 9 (crownlte) initramfs init for the Debian userland.
  *
- * Mounts devtmpfs, proc, sysfs and configfs, binds the CDC ACM gadget
- * (1d6b:0104) so the USB serial port exists, logs its steps to the console
- * (framebuffer console on the panel), then execs systemd as PID 1.
+ * Mounts devtmpfs, proc and sysfs, clears the framebuffer so the panel stays
+ * black, binds the composite CDC NCM + ACM gadget (1d6b:0104) so usb0 and
+ * the USB serial port exist, logs to kmsg and the serial port only, then
+ * execs systemd as PID 1.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/fb.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -35,11 +39,10 @@ static void say(const char *fmt, ...)
 		return;
 	if ((size_t)n >= sizeof(buf))
 		n = (int)sizeof(buf) - 1;
-	dprintf(STDOUT_FILENO, "note9-init: %s\n", buf);
-	if (tty >= 0)
-		dprintf(tty, "note9-init: %s\n", buf);
 	if (kmsg >= 0)
 		dprintf(kmsg, "<6>note9-init: %s\n", buf);
+	if (tty >= 0)
+		dprintf(tty, "note9-init: %s\n", buf);
 }
 
 static void dump_pstore(void)
@@ -50,6 +53,10 @@ static void dump_pstore(void)
 
 	if (!d)
 		return;
+	if (tty < 0) {
+		closedir(d);
+		return;
+	}
 	while ((de = readdir(d))) {
 		char path[340];
 		int fd;
@@ -66,19 +73,10 @@ static void dump_pstore(void)
 			ssize_t off = 0;
 
 			while (off < n) {
-				ssize_t w = write(STDOUT_FILENO, buf + off, (size_t)(n - off));
+				ssize_t w = write(tty, buf + off, (size_t)(n - off));
 				if (w <= 0)
 					break;
 				off += w;
-			}
-			if (tty >= 0) {
-				off = 0;
-				while (off < n) {
-					ssize_t w = write(tty, buf + off, (size_t)(n - off));
-					if (w <= 0)
-						break;
-					off += w;
-				}
 			}
 		}
 		close(fd);
@@ -105,12 +103,99 @@ static void mk(const char *path)
 		say("mkdir %s: %s", path, strerror(errno));
 }
 
+/* Clear the bootloader framebuffer so the panel is black, not a log. */
+static void blank_fb(void)
+{
+	struct fb_fix_screeninfo fix;
+	struct fb_var_screeninfo var;
+	void *mem;
+	int fd;
+
+	fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
+	if (fd < 0) {
+		say("fb0: open: %s", strerror(errno));
+		return;
+	}
+	if (ioctl(fd, FBIOGET_FSCREENINFO, &fix) ||
+	    ioctl(fd, FBIOGET_VSCREENINFO, &var)) {
+		say("fb0: ioctl: %s", strerror(errno));
+		close(fd);
+		return;
+	}
+	mem = mmap(NULL, fix.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (mem == MAP_FAILED) {
+		say("fb0: mmap: %s", strerror(errno));
+		close(fd);
+		return;
+	}
+	memset(mem, 0, fix.smem_len);
+	munmap(mem, fix.smem_len);
+	say("fb0: cleared %ux%u %u bpp", var.xres, var.yres, var.bits_per_pixel);
+	close(fd);
+}
+
+static int linkf(const char *base, const char *func)
+{
+	char tpath[512], lpath[512];
+
+	/* configfs resolves a symlink target with kern_path() against the
+	 * caller's cwd, so this must be the absolute path. */
+	snprintf(tpath, sizeof(tpath), "%s/functions/%s", base, func);
+	snprintf(lpath, sizeof(lpath), "%s/configs/c.1/%s", base, func);
+	if (symlink(tpath, lpath) && errno != EEXIST)
+		return -errno;
+	return 0;
+}
+
+/* CDC NCM for the USB Ethernet link, with a WINNCM Microsoft OS descriptor
+ * so Windows binds it without a driver. Failure is not fatal: the caller
+ * goes on with ACM alone and still has the serial console. */
+static int ncm(const char *base)
+{
+	char tpath[512], lpath[512], path[512];
+	int r;
+
+	snprintf(path, sizeof(path), "%s/functions/ncm.usb0", base);
+	mk(path);
+	snprintf(path, sizeof(path), "%s/functions/ncm.usb0/dev_addr", base);
+	r = put(path, "02:1d:6b:01:04:01");
+	if (r)
+		return r;
+	snprintf(path, sizeof(path), "%s/functions/ncm.usb0/host_addr", base);
+	r = put(path, "02:1d:6b:01:04:02");
+	if (r)
+		return r;
+	snprintf(path, sizeof(path),
+		 "%s/functions/ncm.usb0/os_desc/interface.ncm/compatible_id", base);
+	r = put(path, "WINNCM");
+	if (r)
+		return r;
+	snprintf(path, sizeof(path), "%s/os_desc/use", base);
+	r = put(path, "1");
+	if (r)
+		return r;
+	snprintf(path, sizeof(path), "%s/os_desc/b_vendor_code", base);
+	r = put(path, "0xcd");
+	if (r)
+		return r;
+	snprintf(path, sizeof(path), "%s/os_desc/qw_sign", base);
+	r = put(path, "MSFT100");
+	if (r)
+		return r;
+	snprintf(tpath, sizeof(tpath), "%s/configs/c.1", base);
+	snprintf(lpath, sizeof(lpath), "%s/os_desc/c.1", base);
+	if (symlink(tpath, lpath) && errno != EEXIST)
+		return -errno;
+	return linkf(base, "ncm.usb0");
+}
+
 static int gadget(void)
 {
 	const char *base = "/sys/kernel/config/usb_gadget/crownlte";
 	struct dirent *de;
 	DIR *udcs;
 	char name[256] = {0}, path[512];
+	int r;
 
 	udcs = opendir("/sys/class/udc");
 	if (!udcs)
@@ -132,28 +217,26 @@ static int gadget(void)
 } while (0)
 	SET("idVendor", "0x1d6b");
 	SET("idProduct", "0x0104");
-	SET("bDeviceClass", "0x02");
-	SET("bDeviceSubClass", "0");
-	SET("bDeviceProtocol", "0");
+	SET("bDeviceClass", "0xef");
+	SET("bDeviceSubClass", "0x02");
+	SET("bDeviceProtocol", "0x01");
 	mk("/sys/kernel/config/usb_gadget/crownlte/strings/0x409");
 	SET("strings/0x409/serialnumber", "crownlte-debian");
 	SET("strings/0x409/manufacturer", "Kernel bring-up");
-	SET("strings/0x409/product", "Note9 Debian serial");
+	SET("strings/0x409/product", "Note9 Debian NCM and serial");
 	mk("/sys/kernel/config/usb_gadget/crownlte/configs/c.1");
 	mk("/sys/kernel/config/usb_gadget/crownlte/configs/c.1/strings/0x409");
-	SET("configs/c.1/strings/0x409/configuration", "Serial console");
+	SET("configs/c.1/strings/0x409/configuration", "NCM and serial console");
 	SET("configs/c.1/MaxPower", "100");
 	mk("/sys/kernel/config/usb_gadget/crownlte/functions/acm.usb0");
-	{
-		char tpath[512], lpath[512];
-
-		/* configfs resolves a symlink target with kern_path() against the
-		 * caller's cwd, so this must be the absolute path. */
-		snprintf(tpath, sizeof(tpath), "%s/functions/acm.usb0", base);
-		snprintf(lpath, sizeof(lpath), "%s/configs/c.1/acm.usb0", base);
-		if (symlink(tpath, lpath) && errno != EEXIST)
-			return -errno;
+	r = linkf(base, "acm.usb0");
+	if (r) {
+		say("acm: %s", strerror(-r));
+		return r;
 	}
+	r = ncm(base);
+	if (r)
+		say("ncm: %s - ACM only", strerror(-r));
 	SET("UDC", name);
 #undef SET
 	return 0;
@@ -161,7 +244,7 @@ static int gadget(void)
 
 int main(void)
 {
-	int console, r;
+	int r;
 
 	mk("/proc"); mk("/sys"); mk("/dev"); mk("/run"); mk("/tmp");
 	if (mount("devtmpfs", "/dev", "devtmpfs", MS_NOSUID, "mode=0755") && errno != EBUSY)
@@ -171,16 +254,9 @@ int main(void)
 	if (mount("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NOEXEC | MS_NODEV, NULL) && errno != EBUSY)
 		say("sysfs mount failed");
 
-	console = open("/dev/console", O_RDWR | O_NOCTTY);
-	if (console >= 0) {
-		dup2(console, 0);
-		dup2(console, 1);
-		dup2(console, 2);
-		if (console > 2)
-			close(console);
-	}
 	kmsg = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
 	say("initramfs: starting");
+	blank_fb();
 
 	mk("/sys/kernel/config");
 	if (mount("configfs", "/sys/kernel/config", "configfs",

@@ -8,15 +8,15 @@
 ARG BASE=ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 ARG DEBIAN=debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
-# Minimal Debian 13 arm64 userland: systemd, udev, dbus/logind, core console
-# tools. Docs, man pages, apt timers and getty@tty1 stay out.
+# Minimal Debian 13 arm64 userland: systemd, udev, dbus/logind, sshd, core
+# console tools. Docs, man pages, apt timers and getty@tty1 stay out.
 FROM --platform=linux/arm64 ${DEBIAN} AS userland
 
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       systemd-sysv systemd udev dbus libpam-systemd dbus-user-session \
-      iproute2 procps ca-certificates \
+      iproute2 procps ca-certificates openssh-server openssh-sftp-server rsync \
     && apt-get clean && rm -rf /var/lib/apt/lists/* \
     && rm -f /etc/systemd/system/timers.target.wants/apt-daily.timer \
              /etc/systemd/system/timers.target.wants/apt-daily-upgrade.timer \
@@ -74,17 +74,11 @@ RUN mkdir -p /src/twrp && cd /src/twrp \
  && rm -f jar
 
 # Kernel Image, out of tree (the Mali driver does not build with O= inside the
-# tree). VT and the framebuffer console are turned on so the panel shows the
-# kernel log, and console=tty0 goes into the bootargs. The DTB comes from
-# crownlte-rom-ram's build-dtb.sh with the kernel's own dtc.
+# tree). VT and the framebuffer console stay off - the panel carried the kernel
+# log for one boot on 2026-12-28 and the init clears fb0 to black for the OLED.
+# The DTB comes from crownlte-rom-ram's build-dtb.sh with the kernel's own dtc.
 RUN mkdir -p /build /out \
  && cp /src/kernel/arch/arm64/configs/crownlte-int14.config /build/.config \
- && cd /build \
- && /src/kernel/scripts/config -e VT -e VT_CONSOLE -e FRAMEBUFFER_CONSOLE \
-      -d FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER \
- && cd /src \
- && sed -i 's/bootargs = "panic=30 ro sched_verbose no_console_suspend"/bootargs = "console=tty0 panic=30 ro sched_verbose no_console_suspend"/' \
-      /src/kernel/arch/arm64/boot/dts/exynos/exynos9810-crownlte-romram-v23a-int12.dts \
  && make -C /src/kernel O=/build ARCH=arm64 LLVM=-18 olddefconfig \
  && make -C /src/kernel O=/build ARCH=arm64 LLVM=-18 -j"$(nproc)" Image \
  && cp /build/arch/arm64/boot/Image /out/Image \
@@ -92,12 +86,14 @@ RUN mkdir -p /build /out \
       /src/kernel/arch/arm64/boot/dts/exynos/exynos9810-crownlte-romram-v23a-int14.dts /out/int14.dtb
 
 # Debian userland initramfs: the arm64 tree from the userland stage plus
-# /init (rootfs-init.c), which binds the ACM gadget and execs systemd. Packed
-# with xz and --check=crc32: the kernel's xz decoder accepts only none/CRC32
-# checks (CRC64, xz's default, fails the header with XZ_OPTIONS_ERROR). No
-# getty on the panel; a root autologin getty waits on ttyGS0.
+# /init (rootfs-init.c), which binds the composite CDC NCM + ACM gadget,
+# clears the panel and execs systemd. Packed with xz and --check=crc32: the
+# kernel's xz decoder accepts only none/CRC32 checks (CRC64, xz's default,
+# fails the header with XZ_OPTIONS_ERROR). No getty on the panel; a root
+# autologin getty waits on ttyGS0, and sshd listens on usb0 (172.16.42.2/24,
+# DHCP server for the host).
 COPY --from=userland / /tmp/rootfs
-COPY rootfs-init.c /src/
+COPY rootfs-init.c authorized_keys /src/
 RUN aarch64-linux-gnu-gcc -static -Os -Wall -Wextra -Werror -o /tmp/rootfs/init /src/rootfs-init.c \
  && chmod 0755 /tmp/rootfs/init \
  && echo note9 > /tmp/rootfs/etc/hostname \
@@ -112,6 +108,25 @@ RUN aarch64-linux-gnu-gcc -static -Os -Wall -Wextra -Werror -o /tmp/rootfs/init 
       > /tmp/rootfs/etc/systemd/system/serial-getty@ttyGS0.service.d/autologin.conf \
  && printf '[Login]\nNAutoVTs=0\n' > /tmp/rootfs/etc/systemd/logind.conf \
  && printf '[Journal]\nStorage=volatile\nRuntimeMaxUse=16M\n' > /tmp/rootfs/etc/systemd/journald.conf \
+ && mkdir -p /tmp/rootfs/root/.ssh /tmp/rootfs/etc/ssh/sshd_config.d \
+             /tmp/rootfs/etc/systemd/network \
+             /tmp/rootfs/etc/systemd/system/multi-user.target.wants \
+             /tmp/rootfs/etc/systemd/system/sockets.target.wants \
+ && cp /src/authorized_keys /tmp/rootfs/root/.ssh/authorized_keys \
+ && chmod 700 /tmp/rootfs/root/.ssh \
+ && chmod 600 /tmp/rootfs/root/.ssh/authorized_keys \
+ && printf 'PermitRootLogin prohibit-password\nPasswordAuthentication no\n' \
+      > /tmp/rootfs/etc/ssh/sshd_config.d/10-note9.conf \
+ && printf '[Match]\nMACAddress=02:1d:6b:01:04:01\n\n[Link]\nRequiredForOnline=no\n\n[Network]\nDHCP=no\nAddress=172.16.42.2/24\nDHCPServer=yes\n\n[DHCPServer]\nPoolOffset=10\nPoolSize=1\nEmitRouter=no\nEmitDNS=no\nEmitNTP=no\n' \
+      > /tmp/rootfs/etc/systemd/network/10-usb0.network \
+ && ln -sf /usr/lib/systemd/system/ssh.service \
+           /tmp/rootfs/etc/systemd/system/multi-user.target.wants/ssh.service \
+ && ln -sf /usr/lib/systemd/system/systemd-networkd.service \
+           /tmp/rootfs/etc/systemd/system/multi-user.target.wants/systemd-networkd.service \
+ && ln -sf /usr/lib/systemd/system/systemd-networkd.socket \
+           /tmp/rootfs/etc/systemd/system/sockets.target.wants/systemd-networkd.socket \
+ && ln -sf /usr/lib/systemd/system/systemd-networkd.service \
+           /tmp/rootfs/etc/systemd/system/dbus-org.freedesktop.network1.service \
  && find /tmp/rootfs -exec touch -h -d @0 {} + \
  && cd /tmp/rootfs \
  && find . -print0 | LC_ALL=C sort -z | cpio --null -o --format=newc --reproducible --owner=0:0 \
