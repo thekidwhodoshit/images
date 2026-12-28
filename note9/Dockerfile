@@ -17,7 +17,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       systemd-sysv systemd udev dbus libpam-systemd dbus-user-session \
       iproute2 procps ca-certificates openssh-server openssh-sftp-server rsync \
-      wpa_supplicant iw wireless-regdb \
+      wpasupplicant iw wireless-regdb \
     && apt-get clean && rm -rf /var/lib/apt/lists/* \
     && rm -f /etc/systemd/system/timers.target.wants/apt-daily.timer \
              /etc/systemd/system/timers.target.wants/apt-daily-upgrade.timer \
