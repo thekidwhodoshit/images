@@ -17,6 +17,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       systemd-sysv systemd udev dbus libpam-systemd dbus-user-session \
       iproute2 procps ca-certificates openssh-server openssh-sftp-server rsync \
+      wpa_supplicant iw wireless-regdb \
     && apt-get clean && rm -rf /var/lib/apt/lists/* \
     && rm -f /etc/systemd/system/timers.target.wants/apt-daily.timer \
              /etc/systemd/system/timers.target.wants/apt-daily-upgrade.timer \
@@ -102,7 +103,7 @@ RUN mkdir -p /build /out \
 # console is tty0 (console=tty0); a root autologin getty waits on ttyGS0,
 # and sshd listens on usb0 (172.16.42.2/24, DHCP server for the host).
 COPY --from=userland / /tmp/rootfs
-COPY rootfs-init.c authorized_keys panel-blank.c /src/
+COPY rootfs-init.c authorized_keys panel-blank.c wifi-up.sh /src/
 RUN aarch64-linux-gnu-gcc -static -Os -Wall -Wextra -Werror -o /tmp/rootfs/init /src/rootfs-init.c \
  && chmod 0755 /tmp/rootfs/init \
  && echo note9 > /tmp/rootfs/etc/hostname \
@@ -142,6 +143,12 @@ RUN aarch64-linux-gnu-gcc -static -Os -Wall -Wextra -Werror -o /tmp/rootfs/init 
       > /tmp/rootfs/etc/systemd/system/note9-panel-blank.service \
  && ln -sf /etc/systemd/system/note9-panel-blank.service \
            /tmp/rootfs/etc/systemd/system/multi-user.target.wants/note9-panel-blank.service \
+ && cp /src/wifi-up.sh /tmp/rootfs/usr/local/sbin/note9-wifi-up.sh \
+ && chmod 0755 /tmp/rootfs/usr/local/sbin/note9-wifi-up.sh \
+ && printf '[Unit]\nDescription=Note 9 UFS probe release, VENDOR mount and Wi-Fi bring-up\nAfter=systemd-udevd.service\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/local/sbin/note9-wifi-up.sh\n\n[Install]\nWantedBy=multi-user.target\n' \
+      > /tmp/rootfs/etc/systemd/system/note9-wifi.service \
+ && ln -sf /etc/systemd/system/note9-wifi.service \
+           /tmp/rootfs/etc/systemd/system/multi-user.target.wants/note9-wifi.service \
  && find /tmp/rootfs -exec touch -h -d @0 {} + \
  && cd /tmp/rootfs \
  && find . -print0 | LC_ALL=C sort -z | cpio --null -o --format=newc --reproducible --owner=0:0 \
