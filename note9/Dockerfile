@@ -1,16 +1,36 @@
-# Note 9 (SM-N960F, crownlte): Linux 6.12 kernel and boot artifacts.
+# Note 9 (SM-N960F, crownlte): Linux 6.12 kernel boot artifacts.
 #
 # Built here, not on compute-node0: node0 has no room for the toolchain and its
 # kernel build starves the llama server. Every input is pinned - the base by
-# digest, the three repos by commit, TWRP by sha256. Outputs land in /out and the
-# workflow attaches them to the note9-build release.
+# digest, the three repos by commit, TWRP by sha256, Debian by digest. Outputs
+# land in /out and the workflow attaches them to the note9-build release.
 
 ARG BASE=ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+ARG DEBIAN=debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+
+# Minimal Debian 13 arm64 userland: systemd, udev, dbus/logind, core console
+# tools. Docs, man pages, apt timers and getty@tty1 stay out.
+FROM --platform=linux/arm64 ${DEBIAN} AS userland
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      systemd-sysv systemd udev dbus libpam-systemd dbus-user-session \
+      iproute2 procps ca-certificates \
+    && apt-get clean && rm -rf /var/lib/apt/lists/* \
+    && rm -f /etc/systemd/system/timers.target.wants/apt-daily.timer \
+             /etc/systemd/system/timers.target.wants/apt-daily-upgrade.timer \
+             /etc/systemd/system/timers.target.wants/dpkg-db-backup.timer \
+             /etc/systemd/system/timers.target.wants/fstrim.timer \
+             /etc/systemd/system/getty.target.wants/getty@tty1.service \
+    && rm -rf /usr/share/man /usr/share/groff /usr/share/info \
+    && find /usr/share/doc -type f ! -name copyright -delete \
+    && find /usr/share/doc -type d -empty -delete
 
 FROM ${BASE} AS build
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates git curl bzip2 cpio gzip python3 \
+      ca-certificates git curl cpio gzip xz-utils python3 \
       clang-18 lld-18 llvm-18 make bc bison flex libssl-dev libelf-dev \
       gcc-aarch64-linux-gnu libc6-dev-arm64-cross linux-libc-dev-arm64-cross \
       build-essential libncurses-dev \
@@ -23,8 +43,6 @@ ARG SHIM_COMMIT=369063717d68547cff57e6e9defc0dc7f428cf26
 ARG ROMRAM_REPO=https://github.com/dotcomdomain/crownlte-rom-ram
 ARG ROMRAM_COMMIT=d2989beb1e4e00faef2bd06fd1d75dc4b9f1586f
 ARG TWRP_SHA256=7ea8960e5c8df86f07c6d6b3f5b4ab6fa1c533cafd46cd4e2578d32867f154af
-ARG BUSYBOX_VERSION=1.38.0
-ARG BUSYBOX_SHA256=34f9ea6ff8636f2c9241153b9114eefa9e65674a45318ae1ef95bb5f31c53bb2
 
 WORKDIR /src
 
@@ -56,43 +74,47 @@ RUN mkdir -p /src/twrp && cd /src/twrp \
  && rm -f jar
 
 # Kernel Image, out of tree (the Mali driver does not build with O= inside the
-# tree). The DTB comes from crownlte-rom-ram's build-dtb.sh with the kernel's
-# own dtc, as its README says.
+# tree). VT and the framebuffer console are turned on so the panel shows the
+# kernel log, and console=tty0 goes into the bootargs. The DTB comes from
+# crownlte-rom-ram's build-dtb.sh with the kernel's own dtc.
 RUN mkdir -p /build /out \
  && cp /src/kernel/arch/arm64/configs/crownlte-int14.config /build/.config \
+ && cd /build \
+ && /src/kernel/scripts/config -e VT -e VT_CONSOLE -e FRAMEBUFFER_CONSOLE \
+      -d FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER \
+ && cd /src \
+ && sed -i 's/bootargs = "panic=30 ro sched_verbose no_console_suspend"/bootargs = "console=tty0 panic=30 ro sched_verbose no_console_suspend"/' \
+      /src/kernel/arch/arm64/boot/dts/exynos/exynos9810-crownlte-romram-v23a-int12.dts \
  && make -C /src/kernel O=/build ARCH=arm64 LLVM=-18 olddefconfig \
  && make -C /src/kernel O=/build ARCH=arm64 LLVM=-18 -j"$(nproc)" Image \
  && cp /build/arch/arm64/boot/Image /out/Image \
  && KSRC=/src/kernel KO=/build /src/romram/build-dtb.sh \
       /src/kernel/arch/arm64/boot/dts/exynos/exynos9810-crownlte-romram-v23a-int14.dts /out/int14.dtb
 
-# Static busybox for the shell initramfs, from busybox.net and pinned by
-# sha256; installed alongside /init in the same rootfs. CONFIG_TC is off
-# because the tc applet uses the CBQ uapi the 6.12 headers no longer carry.
-RUN mkdir -p /src/busybox /tmp/rootfs && cd /src/busybox \
- && curl -fsSLO "https://busybox.net/downloads/busybox-${BUSYBOX_VERSION}.tar.bz2" \
- && echo "${BUSYBOX_SHA256}  busybox-${BUSYBOX_VERSION}.tar.bz2" | sha256sum -c - \
- && tar -xjf "busybox-${BUSYBOX_VERSION}.tar.bz2" \
- && make -C "busybox-${BUSYBOX_VERSION}" CROSS_COMPILE=aarch64-linux-gnu- defconfig \
- && sed -i -e 's/^# CONFIG_STATIC is not set.*/CONFIG_STATIC=y/' \
-      -e 's/^CONFIG_TC=y.*/# CONFIG_TC is not set/' "busybox-${BUSYBOX_VERSION}/.config" \
- && make -C "busybox-${BUSYBOX_VERSION}" CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" \
- && make -C "busybox-${BUSYBOX_VERSION}" CROSS_COMPILE=aarch64-linux-gnu- \
-      CONFIG_PREFIX=/tmp/rootfs install
-
-# Diagnostic initramfs: /init fills the screen and draws the previous boot's
-# /sys/fs/pstore text, so a boot is visible without USB, and once the gadget
-# binds it runs a root busybox shell on /dev/ttyGS0. The font comes from the
-# kernel's lib/fonts/font_8x8.c.
-COPY diag-init.c gen-font.py /src/
-RUN python3 /src/gen-font.py /src/kernel/lib/fonts/font_8x8.c /src/diag-font.h \
- && aarch64-linux-gnu-gcc -static -Os -Wall -Wextra -Werror -I/src \
-      /src/diag-init.c -o /tmp/rootfs/init \
+# Debian userland initramfs: the arm64 tree from the userland stage plus
+# /init (rootfs-init.c), which binds the ACM gadget and execs systemd. Packed
+# with xz (the kernel has CONFIG_RD_XZ). No getty on the panel; a root
+# autologin getty waits on the USB serial port ttyGS0.
+COPY --from=userland / /tmp/rootfs
+COPY rootfs-init.c /src/
+RUN aarch64-linux-gnu-gcc -static -Os -Wall -Wextra -Werror -o /tmp/rootfs/init /src/rootfs-init.c \
  && chmod 0755 /tmp/rootfs/init \
+ && echo note9 > /tmp/rootfs/etc/hostname \
+ && : > /tmp/rootfs/etc/machine-id \
+ && rm -f /tmp/rootfs/etc/systemd/system/getty.target.wants/getty@tty1.service \
+ && ln -sf /dev/null /tmp/rootfs/etc/systemd/system/getty@tty1.service \
+ && mkdir -p /tmp/rootfs/etc/systemd/system/getty.target.wants \
+             /tmp/rootfs/etc/systemd/system/serial-getty@ttyGS0.service.d \
+ && ln -sf /lib/systemd/system/serial-getty@.service \
+           /tmp/rootfs/etc/systemd/system/getty.target.wants/serial-getty@ttyGS0.service \
+ && printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin root --noclear %%I linux\n' \
+      > /tmp/rootfs/etc/systemd/system/serial-getty@ttyGS0.service.d/autologin.conf \
+ && printf '[Login]\nNAutoVTs=0\n' > /tmp/rootfs/etc/systemd/logind.conf \
+ && printf '[Journal]\nStorage=volatile\nRuntimeMaxUse=16M\n' > /tmp/rootfs/etc/systemd/journald.conf \
  && find /tmp/rootfs -exec touch -h -d @0 {} + \
  && cd /tmp/rootfs \
  && find . -print0 | LC_ALL=C sort -z | cpio --null -o --format=newc --reproducible --owner=0:0 \
-      | gzip -n > /out/diagnostic-initramfs.cpio.gz
+      | xz -T0 -9 > /out/debian-initramfs.cpio.xz
 
 # uniLoader-based boot shim with Image, DTB and ramdisk embedded. Built in-tree:
 # with O= the linker script's arch/aarch64 directory does not exist in the
@@ -100,7 +122,7 @@ RUN python3 /src/gen-font.py /src/kernel/lib/fonts/font_8x8.c /src/diag-font.h \
 RUN mkdir -p /src/shim/blob \
  && cp /out/Image /src/shim/blob/Image \
  && cp /out/int14.dtb /src/shim/blob/dtb \
- && cp /out/diagnostic-initramfs.cpio.gz /src/shim/blob/ramdisk \
+ && cp /out/debian-initramfs.cpio.xz /src/shim/blob/ramdisk \
  && cp /src/shim/configs/crownlte-romram.config /src/shim/.config \
  && make -C /src/shim ARCH=aarch64 CROSS_COMPILE=aarch64-linux-gnu- \
       CFLAGS_KERNEL=-Werror KERNEL_PATH=/src/shim/blob/Image DT_PATH=/src/shim/blob/dtb \
@@ -109,7 +131,7 @@ RUN mkdir -p /src/shim/blob \
 
 COPY pack_recovery.py /src/pack_recovery.py
 RUN python3 /src/pack_recovery.py /src/twrp/twrp.img /out/uniLoader /out/recovery.img \
- && cd /out && sha256sum Image int14.dtb diagnostic-initramfs.cpio.gz uniLoader recovery.img > SHA256SUMS
+ && cd /out && sha256sum Image int14.dtb debian-initramfs.cpio.xz uniLoader recovery.img > SHA256SUMS
 
 FROM scratch AS artifacts
 COPY --from=build /out /

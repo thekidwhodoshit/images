@@ -50,9 +50,16 @@ def main():
     need(pos == len(parent), 'parent length matches its sections')
 
     parts['kernel'] = loader
+    # The shim boots its own embedded blob, so the parent's ramdisk and dt are
+    # dead weight: drop them and leave that room to the initramfs inside
+    # uniLoader.
+    parts['ramdisk'] = b''
+    parts['dt'] = b''
 
     hdr = bytearray(parent[:page])
     struct.pack_into('<I', hdr, 8, len(loader))
+    struct.pack_into('<I', hdr, 16, 0)
+    struct.pack_into('<I', hdr, 40, 0)
     digest = hashlib.sha1()
     for name in ['kernel', 'ramdisk', 'second', 'dt']:
         if name != 'dt' or parts['dt']:
