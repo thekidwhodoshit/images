@@ -86,8 +86,9 @@ RUN mkdir -p /build /out \
 
 # Debian userland initramfs: the arm64 tree from the userland stage plus
 # /init (rootfs-init.c), which binds the ACM gadget and execs systemd. Packed
-# with xz (the kernel has CONFIG_RD_XZ). No getty on the panel; a root
-# autologin getty waits on the USB serial port ttyGS0.
+# with xz and --check=crc32: the kernel's xz decoder accepts only none/CRC32
+# checks (CRC64, xz's default, fails the header with XZ_OPTIONS_ERROR). No
+# getty on the panel; a root autologin getty waits on ttyGS0.
 COPY --from=userland / /tmp/rootfs
 COPY rootfs-init.c /src/
 RUN aarch64-linux-gnu-gcc -static -Os -Wall -Wextra -Werror -o /tmp/rootfs/init /src/rootfs-init.c \
@@ -107,7 +108,7 @@ RUN aarch64-linux-gnu-gcc -static -Os -Wall -Wextra -Werror -o /tmp/rootfs/init 
  && find /tmp/rootfs -exec touch -h -d @0 {} + \
  && cd /tmp/rootfs \
  && find . -print0 | LC_ALL=C sort -z | cpio --null -o --format=newc --reproducible --owner=0:0 \
-      | xz -T0 -9 > /out/debian-initramfs.cpio.xz
+      | xz -T0 -9 --check=crc32 > /out/debian-initramfs.cpio.xz
 
 # uniLoader-based boot shim with Image, DTB and ramdisk embedded. Built in-tree:
 # with O= the linker script's arch/aarch64 directory does not exist in the
