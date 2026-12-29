@@ -81,7 +81,10 @@ RUN mkdir -p /src/twrp && cd /src/twrp \
 # build-dtb.sh with the kernel's own dtc. The UFS read-only diagnostic guard is
 # lifted: CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO is off and the DT property
 # crownlte,read-only-diagnostic is removed, so the UFS host probes at boot and
-# its SCSI queue no longer rejects write commands.
+# its SCSI queue no longer rejects write commands. The G-POWEROFF gate is
+# armed (exynos9810-crownlte-g-poweroff.dtsi in the int14 DTB), so poweroff is
+# 4.9's poweroff: no charger waits for the power key's release and clears PMU
+# PS_HOLD_CONTROL bit 8 (the PMIC cuts the power), a charger resets into LPM.
 RUN mkdir -p /build /out \
  && cp /src/kernel/arch/arm64/configs/crownlte-int14.config /build/.config \
  && cd /build \
@@ -93,6 +96,8 @@ RUN mkdir -p /build /out \
       /src/kernel/arch/arm64/boot/dts/exynos/exynos9810-crownlte-romram-v23a-int12.dts \
  && sed -i '/crownlte,read-only-diagnostic;/d' \
       /src/kernel/arch/arm64/boot/dts/exynos/exynos9810-crownlte-romram-v23a.dts \
+ && sed -i 's|#include "exynos9810-crownlte-romram-v23a-int13.dts"|#include "exynos9810-crownlte-romram-v23a-int13.dts"\n#include "exynos9810-crownlte-g-poweroff.dtsi"|' \
+      /src/kernel/arch/arm64/boot/dts/exynos/exynos9810-crownlte-romram-v23a-int14.dts \
  && make -C /src/kernel O=/build ARCH=arm64 LLVM=-18 olddefconfig \
  && make -C /src/kernel O=/build ARCH=arm64 LLVM=-18 -j"$(nproc)" Image \
  && cp /build/arch/arm64/boot/Image /out/Image \
