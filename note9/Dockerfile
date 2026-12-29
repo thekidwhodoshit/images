@@ -78,15 +78,21 @@ RUN mkdir -p /src/twrp && cd /src/twrp \
 # tree). VT and the framebuffer console put the kernel and console log on the
 # panel (console=tty0); note9-panel-blank in the initramfs blacks the panel
 # after a minute with no key press. The DTB comes from crownlte-rom-ram's
-# build-dtb.sh with the kernel's own dtc.
+# build-dtb.sh with the kernel's own dtc. The UFS read-only diagnostic guard is
+# lifted: CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO is off and the DT property
+# crownlte,read-only-diagnostic is removed, so the UFS host probes at boot and
+# its SCSI queue no longer rejects write commands.
 RUN mkdir -p /build /out \
  && cp /src/kernel/arch/arm64/configs/crownlte-int14.config /build/.config \
  && cd /build \
  && /src/kernel/scripts/config -e VT -e VT_CONSOLE -e FRAMEBUFFER_CONSOLE \
       -d FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER \
+      -d SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO \
  && cd /src \
  && sed -i 's/bootargs = "panic=30 ro sched_verbose no_console_suspend"/bootargs = "console=tty0 panic=30 ro sched_verbose no_console_suspend"/' \
       /src/kernel/arch/arm64/boot/dts/exynos/exynos9810-crownlte-romram-v23a-int12.dts \
+ && sed -i '/crownlte,read-only-diagnostic;/d' \
+      /src/kernel/arch/arm64/boot/dts/exynos/exynos9810-crownlte-romram-v23a.dts \
  && make -C /src/kernel O=/build ARCH=arm64 LLVM=-18 olddefconfig \
  && make -C /src/kernel O=/build ARCH=arm64 LLVM=-18 -j"$(nproc)" Image \
  && cp /build/arch/arm64/boot/Image /out/Image \
