@@ -9,11 +9,13 @@
 
 ARG DEVEL_IMAGE=nvidia/cuda:12.8.1-devel-ubuntu24.04@sha256:520292dbb4f755fd360766059e62956e9379485d9e073bbd2f6e3c20c270ed66
 ARG RUNTIME_IMAGE=nvidia/cuda:12.8.1-runtime-ubuntu24.04@sha256:ebef3c171eeef0298e4eb2e4be843105edf3b8b0ac45e0b43acee358e8046867
-# llama.cpp PR #33774 (--kv-offload-sparse) is not merged; the head of that PR
-# is what is built, by ref and by commit. The checkout is checked against the
-# commit, so a moved PR head fails the build instead of changing the image.
-ARG LLAMA_CPP_REF=refs/pull/33774/head
-ARG LLAMA_CPP_COMMIT=786dc78b83bb66d69dc927458763d3e20db746c8
+# llama.cpp PR #33774 (--kv-offload-sparse) is still unmerged, so the build
+# moved to master after PR #34174 landed --kv-offload-dir: the sparse layers'
+# K/V in a mapped file (--kv-offload-dir). The tip is pinned by commit; the
+# checkout is checked against it, so a moved master fails the build instead of
+# changing the image.
+ARG LLAMA_CPP_REF=2bbde6cd123cb9e344cb7fe4f58746c7f28a204d
+ARG LLAMA_CPP_COMMIT=2bbde6cd123cb9e344cb7fe4f58746c7f28a204d
 
 FROM ${DEVEL_IMAGE} AS build
 
