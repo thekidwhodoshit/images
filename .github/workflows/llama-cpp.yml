@@ -17,9 +17,9 @@ on:
 env:
   # llama.cpp PR #33774 (--kv-offload-sparse) is unmerged; the head commit is
   # pinned and the Dockerfile refuses a checkout that is not that commit.
-  LLAMA_CPP_REF: "refs/pull/33774/head"
-  LLAMA_CPP_COMMIT: "786dc78b83bb66d69dc927458763d3e20db746c8"
-  LLAMA_CPP_LABEL: "pr33774-786dc78"
+  LLAMA_CPP_REF: "2bbde6cd123cb9e344cb7fe4f58746c7f28a204d"
+  LLAMA_CPP_COMMIT: "2bbde6cd123cb9e344cb7fe4f58746c7f28a204d"
+  LLAMA_CPP_LABEL: "master-2bbde6cd"
   REGISTRY: ghcr.io
   IMAGE: thekidwhodoshit/images
 
