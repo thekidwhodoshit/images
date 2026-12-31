@@ -94,7 +94,7 @@ index e5e3fbd..307a21f 100644
  
          // Temporary performance fix:
 diff --git a/ggml/src/ggml-cuda/mmq-config.cuh b/ggml/src/ggml-cuda/mmq-config.cuh
-index 994d637..1ed6df4 100644
+index 994d637..9e41b5a 100644
 --- a/ggml/src/ggml-cuda/mmq-config.cuh
 +++ b/ggml/src/ggml-cuda/mmq-config.cuh
 @@ -98,18 +98,33 @@ struct ggml_cuda_mmq_config {
@@ -151,14 +151,14 @@ index 994d637..1ed6df4 100644
 +// Runtime config selection taking into account whether the current sm_75 device has tensor cores.
 +// The constexpr overload above stays device-independent and is used for compile-time instantiation checks.
 +static __host__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config_runtime(
-+        const ggml_type type, const int J, const bool fallback, const int cc, const ggml_prec prec_src1, const int nstages = 0) {
++        const ggml_type type, const int J, const bool fallback, const int cc, const ggml_prec prec_src1) {
 +#ifndef GGML_CUDA_FORCE_DP4A_MMQ
 +    if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_TURING &&
 +            !ggml_cuda_turing_mma_available(cc)) {
 +        return ggml_cuda_mmq_get_config_pascal_dp4a(type, J, fallback);
 +    }
 +#endif
-+    return ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1, nstages);
++    return ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
 +}
 +
  static constexpr __device__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(ggml_type type, int J, bool fallback, ggml_prec prec_src1) {
