@@ -16,18 +16,23 @@ ARG RUNTIME_IMAGE=nvidia/cuda:12.8.1-runtime-ubuntu24.04@sha256:ebef3c171eeef029
 # changing the image.
 ARG LLAMA_CPP_REF=2bbde6cd123cb9e344cb7fe4f58746c7f28a204d
 ARG LLAMA_CPP_COMMIT=2bbde6cd123cb9e344cb7fe4f58746c7f28a204d
+# The upstream the build fetches from. unslothai/llama.cpp's layer-major
+# series lives in a lineage without --kv-offload-sparse, so its image is an
+# A/B probe only and is built by llama-cpp-layer-major.yml.
+ARG LLAMA_CPP_REPO=ggml-org/llama.cpp
 
 FROM ${DEVEL_IMAGE} AS build
 
 ARG LLAMA_CPP_REF
 ARG LLAMA_CPP_COMMIT
+ARG LLAMA_CPP_REPO
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates git cmake ninja-build build-essential libcurl4-openssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
 RUN git init -q /src \
-    && git -C /src remote add origin https://github.com/ggml-org/llama.cpp \
+    && git -C /src remote add origin "https://github.com/${LLAMA_CPP_REPO}" \
     && git -C /src fetch --depth 1 origin "${LLAMA_CPP_REF}" \
     && git -C /src checkout -q FETCH_HEAD \
     && test "$(git -C /src rev-parse HEAD)" = "${LLAMA_CPP_COMMIT}"
