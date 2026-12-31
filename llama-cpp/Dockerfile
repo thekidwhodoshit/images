@@ -20,12 +20,22 @@ ARG LLAMA_CPP_COMMIT=2bbde6cd123cb9e344cb7fe4f58746c7f28a204d
 # series lives in a lineage without --kv-offload-sparse, so its image is an
 # A/B probe only and is built by llama-cpp-layer-major.yml.
 ARG LLAMA_CPP_REPO=ggml-org/llama.cpp
+# The CUDA architecture to compile for. 75 is the CMP 30HX's real target; the
+# dp4a A/B image builds 61-virtual with GGML_CUDA_FORCE_MMQ=ON instead, the
+# recipe from ggml-org/llama.cpp#36184: sm_75 silicon without tensor cores
+# (the CMP 30HX is TU116, like the GTX 16xx) otherwise selects the Turing/Ampere
+# MMA MMQ configs at runtime, measured ~3x slower on prefill there. CUDA 12.x
+# still compiles compute_61 (CUDA 13 dropped it), so the devel image below can.
+ARG CUDA_ARCH=75
+ARG GGML_CUDA_FORCE_MMQ=
 
 FROM ${DEVEL_IMAGE} AS build
 
 ARG LLAMA_CPP_REF
 ARG LLAMA_CPP_COMMIT
 ARG LLAMA_CPP_REPO
+ARG CUDA_ARCH
+ARG GGML_CUDA_FORCE_MMQ
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates git cmake ninja-build build-essential libcurl4-openssl-dev \
@@ -50,7 +60,8 @@ RUN cmake -S /src -B /src/build -G Ninja \
       -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_BMI2=OFF \
       -DGGML_CPU_REPACK=ON \
       -DGGML_CUDA=ON \
-      -DCMAKE_CUDA_ARCHITECTURES=75 \
+      -DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCH} \
+      $(if [ -n "$GGML_CUDA_FORCE_MMQ" ]; then echo -DGGML_CUDA_FORCE_MMQ=ON; fi) \
       -DGGML_CUDA_FA_QUANTS="f16-f16;q8_0-q8_0;q4_0-q4_0;q8_0-q4_0" \
       -DGGML_CUDA_NCCL=OFF \
       -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
