@@ -28,6 +28,12 @@ ARG LLAMA_CPP_REPO=ggml-org/llama.cpp
 # still compiles compute_61 (CUDA 13 dropped it), so the devel image below can.
 ARG CUDA_ARCH=75
 ARG GGML_CUDA_FORCE_MMQ=
+# Optional source patch applied onto the llama.cpp checkout (a file under
+# patches/, applied with git apply after the checkout). Empty = no patch.
+# 0092-iq2-fused-glu-786dc78.patch is our port of mudler/LocalAI's
+# 0092-cuda-mmq-fused-gate-up-iq.patch: the fused gate/up/GLU MMQ path
+# extended to the IQ2/IQ3 expert types - this model's experts are IQ2_S.
+ARG LLAMA_CPP_PATCH_FILE=
 
 FROM ${DEVEL_IMAGE} AS build
 
@@ -36,6 +42,7 @@ ARG LLAMA_CPP_COMMIT
 ARG LLAMA_CPP_REPO
 ARG CUDA_ARCH
 ARG GGML_CUDA_FORCE_MMQ
+ARG LLAMA_CPP_PATCH_FILE
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates git cmake ninja-build build-essential libcurl4-openssl-dev \
@@ -46,6 +53,12 @@ RUN git init -q /src \
     && git -C /src fetch --depth 1 origin "${LLAMA_CPP_REF}" \
     && git -C /src checkout -q FETCH_HEAD \
     && test "$(git -C /src rev-parse HEAD)" = "${LLAMA_CPP_COMMIT}"
+
+# Optional patch: must apply cleanly to the pinned checkout (git apply
+# --check runs first, so a drifted patch fails the build instead of silently
+# changing the image).
+COPY patches/ /patches/
+RUN if [ -n "$LLAMA_CPP_PATCH_FILE" ]; then git -C /src apply --check "/patches/$LLAMA_CPP_PATCH_FILE" && git -C /src apply "/patches/$LLAMA_CPP_PATCH_FILE"; fi
 
 # libggml-cuda.so records NEEDED libcuda.so.1, and the devel image carries only
 # the toolkit's stub libcuda.so under stubs/. Give the linker a libcuda.so.1 to
