@@ -1,0 +1,896 @@
+diff --git a/ggml/src/ggml-cuda/common-arch.cuh b/ggml/src/ggml-cuda/common-arch.cuh
+index 33986fa..dab3d1c 100644
+--- a/ggml/src/ggml-cuda/common-arch.cuh
++++ b/ggml/src/ggml-cuda/common-arch.cuh
+@@ -101,6 +101,11 @@ static bool turing_mma_available(const int cc) {
+     return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_TURING;
+ }
+ 
++// Like turing_mma_available(), but also checks that the current device actually has tensor cores.
++// sm_75 is used both by Turing GPUs with tensor cores (RTX 20xx) and without them (GTX 16xx, MX450, MX550).
++// The latter are much faster with the Pascal DP4A MMQ kernels than with the sm_75 MMA kernels.
++bool ggml_cuda_turing_mma_available(int cc);
++
+ static bool ampere_mma_available(const int cc) {
+     return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE;
+ }
+diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
+index 412b242..76e7913 100644
+--- a/ggml/src/ggml-cuda/common-context.cuh
++++ b/ggml/src/ggml-cuda/common-context.cuh
+@@ -75,6 +75,7 @@ struct ggml_cuda_device_info {
+         int     warp_size;                      // Number of threads in a dispatch
+         bool    supports_cooperative_launch;    // whether cooperative launch is supported
+         bool    prefer_fp32_acc;                // prefer BF16 inputs with FP32 accumulation for quantized cuBLAS
++        bool    has_tensor_cores;               // false for sm_75 devices without tensor cores (GTX 16xx, MX450, MX550)
+         int     physical_device;                // backing physical CUDA device for this (virtual) device
+         int     physical_share_count;           // number of (virtual) devices sharing this device's physical GPU
+         int     virtual_index;                  // index of this (virtual) device among those sharing its physical GPU
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 24d8518..5bfe576 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -271,7 +271,7 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
+     }
+ 
+     // NVIDIA only: the fused write-back relies on the MMA accumulator layout.
+-    return turing_mma_available(ggml_cuda_info().devices[device].cc);
++    return ggml_cuda_turing_mma_available(ggml_cuda_info().devices[device].cc);
+ }
+ 
+ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index e5e3fbd..307a21f 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -144,6 +144,20 @@ int ggml_cuda_get_device() {
+     return id;
+ }
+ 
++bool ggml_cuda_turing_mma_available(const int cc) {
++    if (!turing_mma_available(cc)) {
++        return false;
++    }
++    const auto & info = ggml_cuda_info();
++    const int device = ggml_cuda_get_device();
++    for (int i = 0; i < info.device_count; ++i) {
++        if (info.devices[i].physical_device == device) {
++            return info.devices[i].has_tensor_cores;
++        }
++    }
++    return true;
++}
++
+ static bool ggml_cuda_env_flag(const char * name) {
+     const char * env = getenv(name);
+     return env != nullptr && std::atoi(env) != 0;
+@@ -396,6 +410,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
+     std::vector<std::pair<int, std::string>> turing_devices_without_mma;
+     for (int id = 0; id < info.device_count; ++id) {
+         const int physical_id = info.devices[id].physical_device;
++        info.devices[id].has_tensor_cores = true;
+ 
+         int device_vmm = 0;
+ 
+@@ -473,12 +488,15 @@ static ggml_cuda_device_info ggml_cuda_init() {
+                       id, prop.name, prop.major, prop.minor, device_vmm ? "yes" : "no",
+                       device_vram_mib);
+         std::string device_name(prop.name);
+-        if (device_name == "NVIDIA GeForce MX450") {
+-            turing_devices_without_mma.push_back({ id, device_name });
+-        } else if (device_name == "NVIDIA GeForce MX550") {
+-            turing_devices_without_mma.push_back({ id, device_name });
+-        } else if (device_name.substr(0, 21) == "NVIDIA GeForce GTX 16") {
++        if (device_name == "NVIDIA GeForce MX450" ||
++            device_name == "NVIDIA GeForce MX550" ||
++            device_name.substr(0, 21) == "NVIDIA GeForce GTX 16") {
+             turing_devices_without_mma.push_back({ id, device_name });
++            info.devices[id].has_tensor_cores = false;
++        }
++        const char * env_tensor_cores = getenv("GGML_CUDA_TENSOR_CORES");
++        if (env_tensor_cores != nullptr) {
++            info.devices[id].has_tensor_cores = atoi(env_tensor_cores) != 0;
+         }
+ 
+         // Temporary performance fix:
+diff --git a/ggml/src/ggml-cuda/mmq-config.cuh b/ggml/src/ggml-cuda/mmq-config.cuh
+index 994d637..1ed6df4 100644
+--- a/ggml/src/ggml-cuda/mmq-config.cuh
++++ b/ggml/src/ggml-cuda/mmq-config.cuh
+@@ -98,18 +98,33 @@ struct ggml_cuda_mmq_config {
+ 
+     // TODO transition all combinations of GPUs and quantizations to the MMA data layout.
+     __host__ int use_mma_data_layout(const int cc) const {
+-        if (amd_mfma_available(cc) || amd_wmma_available(cc) || turing_mma_available(cc)) {
++#ifdef GGML_CUDA_FORCE_DP4A_MMQ
++        if (amd_mfma_available(cc) || amd_wmma_available(cc)) {
+             return true;
+         }
+         return false;
++#else
++        if (amd_mfma_available(cc) || amd_wmma_available(cc) || ggml_cuda_turing_mma_available(cc)) {
++            return true;
++        }
++        return false;
++#endif
+     }
+ 
+     constexpr __device__ bool use_mma_data_layout() const {
++#ifdef GGML_CUDA_FORCE_DP4A_MMQ
++#if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
++        return true;
++#else
++        return false;
++#endif
++#else
+ #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE)
+         return true;
+ #else
+         return false;
+ #endif // defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE)
++#endif
+     }
+ 
+ };
+@@ -164,6 +179,11 @@ static constexpr __host__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(const gg
+         return ggml_cuda_mmq_get_config_rdna2(type, J, fallback);
+     }
+ #endif // GGML_USE_HIP
++#ifdef GGML_CUDA_FORCE_DP4A_MMQ
++    if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
++        return ggml_cuda_mmq_get_config_pascal_dp4a(type, J, fallback);
++    }
++#endif
+     if (blackwell_mma_available(cc)) {
+         // only src1 at Q4 uses the native FP4 config, higher precisions keep src1 at Q8_1
+         if (prec_src1 != GGML_PREC_Q4 && (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4)) {
+@@ -180,6 +200,19 @@ static constexpr __host__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(const gg
+     return ggml_cuda_mmq_get_config_pascal_older(type, J, fallback);
+ }
+ 
++// Runtime config selection taking into account whether the current sm_75 device has tensor cores.
++// The constexpr overload above stays device-independent and is used for compile-time instantiation checks.
++static __host__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config_runtime(
++        const ggml_type type, const int J, const bool fallback, const int cc, const ggml_prec prec_src1, const int nstages = 0) {
++#ifndef GGML_CUDA_FORCE_DP4A_MMQ
++    if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_TURING &&
++            !ggml_cuda_turing_mma_available(cc)) {
++        return ggml_cuda_mmq_get_config_pascal_dp4a(type, J, fallback);
++    }
++#endif
++    return ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1, nstages);
++}
++
+ static constexpr __device__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(ggml_type type, int J, bool fallback, ggml_prec prec_src1) {
+ #ifdef GGML_USE_HIP
+ #ifdef GCN
+@@ -198,6 +231,10 @@ static constexpr __device__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(ggml_t
+     return ggml_cuda_mmq_get_config_rdna2(type, J, fallback);
+ #endif // CDNA
+ #else
++#ifdef GGML_CUDA_FORCE_DP4A_MMQ
++    GGML_UNUSED_VARS(prec_src1);
++    return ggml_cuda_mmq_get_config_pascal_dp4a(type, J, fallback);
++#else
+ #ifdef BLACKWELL_MMA_AVAILABLE
+     // only src1 at Q4 uses the native FP4 config, higher precisions keep src1 at Q8_1
+     if (prec_src1 != GGML_PREC_Q4 && (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4)) {
+@@ -211,6 +248,7 @@ static constexpr __device__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(ggml_t
+ #else
+     return ggml_cuda_mmq_get_config_pascal_older(type, J, fallback);
+ #endif // BLACKWELL_MMA_AVAILABLE
++#endif // GGML_CUDA_FORCE_DP4A_MMQ
+ #endif // GGML_USE_HIP
+     GGML_UNUSED_VARS(type, J, fallback, prec_src1);
+ }
+@@ -396,3 +434,41 @@ extern DECL_MMQ_CASE(GGML_TYPE_MXFP4);
+ extern DECL_MMQ_CASE(GGML_TYPE_NVFP4);
+ extern DECL_MMQ_CASE_W4A4(GGML_TYPE_MXFP4);
+ extern DECL_MMQ_CASE_W4A4(GGML_TYPE_NVFP4);
++
++// DP4A-only MMQ instances, used at runtime on sm_75 devices without tensor cores (GTX 16xx, MX450, MX550).
++#ifndef GGML_CUDA_MMQ_DP4A_INSTANCE
++template <ggml_type type, ggml_prec prec_src1>
++void mul_mat_q_case_dp4a(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream);
++
++#define DECL_MMQ_CASE_DP4A(type)                                                   \
++    template void mul_mat_q_case_dp4a<type, GGML_PREC_Q8>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream)
++#define DECL_MMQ_CASE_W4A4_DP4A(type)                                              \
++    template void mul_mat_q_case_dp4a<type, GGML_PREC_Q4>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream)
++
++extern DECL_MMQ_CASE_DP4A(GGML_TYPE_Q1_0);
++extern DECL_MMQ_CASE_DP4A(GGML_TYPE_Q2_0);
++extern DECL_MMQ_CASE_DP4A(GGML_TYPE_TQ1_0);
++extern DECL_MMQ_CASE_DP4A(GGML_TYPE_TQ2_0);
++extern DECL_MMQ_CASE_DP4A(GGML_TYPE_Q4_0);
++extern DECL_MMQ_CASE_DP4A(GGML_TYPE_Q4_1);
++extern DECL_MMQ_CASE_DP4A(GGML_TYPE_Q5_0);
++extern DECL_MMQ_CASE_DP4A(GGML_TYPE_Q5_1);
++extern DECL_MMQ_CASE_DP4A(GGML_TYPE_Q8_0);
++extern DECL_MMQ_CASE_DP4A(GGML_TYPE_Q2_K);
++extern DECL_MMQ_CASE_DP4A(GGML_TYPE_Q3_K);
++extern DECL_MMQ_CASE_DP4A(GGML_TYPE_Q4_K);
++extern DECL_MMQ_CASE_DP4A(GGML_TYPE_Q5_K);
++extern DECL_MMQ_CASE_DP4A(GGML_TYPE_Q6_K);
++extern DECL_MMQ_CASE_DP4A(GGML_TYPE_IQ1_S);
++extern DECL_MMQ_CASE_DP4A(GGML_TYPE_IQ2_XXS);
++extern DECL_MMQ_CASE_DP4A(GGML_TYPE_IQ2_XS);
++extern DECL_MMQ_CASE_DP4A(GGML_TYPE_IQ2_S);
++extern DECL_MMQ_CASE_DP4A(GGML_TYPE_IQ3_XXS);
++extern DECL_MMQ_CASE_DP4A(GGML_TYPE_IQ3_S);
++extern DECL_MMQ_CASE_DP4A(GGML_TYPE_IQ4_NL);
++extern DECL_MMQ_CASE_DP4A(GGML_TYPE_IQ4_XS);
++extern DECL_MMQ_CASE_DP4A(GGML_TYPE_MXFP4);
++extern DECL_MMQ_CASE_DP4A(GGML_TYPE_NVFP4);
++extern DECL_MMQ_CASE_W4A4_DP4A(GGML_TYPE_MXFP4);
++extern DECL_MMQ_CASE_W4A4_DP4A(GGML_TYPE_NVFP4);
++#endif // GGML_CUDA_MMQ_DP4A_INSTANCE
+diff --git a/ggml/src/ggml-cuda/mmq-load-tiles.cuh b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
+index 8944438..e49b04b 100644
+--- a/ggml/src/ggml-cuda/mmq-load-tiles.cuh
++++ b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
+@@ -234,7 +234,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+     constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
+     constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+ 
+-#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
++#if defined(AMD_MFMA_AVAILABLE) || (defined(TURING_MMA_AVAILABLE) && !defined(GGML_CUDA_FORCE_DP4A_MMQ)) || defined(AMD_WMMA_AVAILABLE)
+     constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+     int   * x_qs = (int   *)  x_tile;
+     float * x_df = (float *) (x_qs + 2*MMQ_TILE_NE_K);
+@@ -242,7 +242,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+     constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_Q4_0, I);
+     int   * x_qs = (int   *)  x_tile;
+     float * x_df = (float *) (x_qs + txs.qs);
+-#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
++#endif // defined(AMD_MFMA_AVAILABLE) || (defined(TURING_MMA_AVAILABLE) && !defined(GGML_CUDA_FORCE_DP4A_MMQ)) || defined(AMD_WMMA_AVAILABLE)
+ 
+     constexpr int threads_per_row = MMQ_ITER_K / (4 * QR4_0);
+     constexpr int nrows = warp_size / threads_per_row;
+@@ -261,12 +261,12 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+         const block_q4_0 * bxi = (const block_q4_0 *) x + kbx0 + i*stride + kbx;
+         const int qs0 = get_int_b2(bxi->qs, kqsx);
+ 
+-#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
++#if defined(AMD_MFMA_AVAILABLE) || (defined(TURING_MMA_AVAILABLE) && !defined(GGML_CUDA_FORCE_DP4A_MMQ)) || defined(AMD_WMMA_AVAILABLE)
+         x_qs[i*sram_stride + kbx*(2*QI4_0) + kqsx + 0]     = __vsub4((qs0 >> 0) & 0x0F0F0F0F, 0x08080808);
+         x_qs[i*sram_stride + kbx*(2*QI4_0) + kqsx + QI4_0] = __vsub4((qs0 >> 4) & 0x0F0F0F0F, 0x08080808);
+ #else
+         x_qs[i*(MMQ_TILE_NE_K + 1) + txi] = qs0;
+-#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE)
++#endif // defined(AMD_MFMA_AVAILABLE) || (defined(TURING_MMA_AVAILABLE) && !defined(GGML_CUDA_FORCE_DP4A_MMQ))
+     }
+ 
+     constexpr int blocks_per_tile_x_row = MMQ_TILE_NE_K / QI4_0;
+@@ -283,11 +283,11 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+ 
+         const block_q4_0 * bxi = (const block_q4_0 *) x + kbx0 + i*stride + kbxd;
+ 
+-#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
++#if defined(AMD_MFMA_AVAILABLE) || (defined(TURING_MMA_AVAILABLE) && !defined(GGML_CUDA_FORCE_DP4A_MMQ)) || defined(AMD_WMMA_AVAILABLE)
+         x_df[i*sram_stride                     + kbxd] = bxi->d;
+ #else
+         x_df[i*(MMQ_TILE_NE_K/QI4_0) + i/QI4_0 + kbxd] = bxi->d;
+-#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
++#endif // defined(AMD_MFMA_AVAILABLE) || (defined(TURING_MMA_AVAILABLE) && !defined(GGML_CUDA_FORCE_DP4A_MMQ)) || defined(AMD_WMMA_AVAILABLE)
+     }
+ }
+ 
+@@ -299,7 +299,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+     constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
+     constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+ 
+-#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
++#if defined(AMD_MFMA_AVAILABLE) || (defined(TURING_MMA_AVAILABLE) && !defined(GGML_CUDA_FORCE_DP4A_MMQ)) || defined(AMD_WMMA_AVAILABLE)
+     constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+     int   * x_qs = (int   *)  x_tile;
+     half2 * x_dm = (half2 *) (x_qs + 2*MMQ_TILE_NE_K);
+@@ -307,7 +307,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+     constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_Q4_1, I);
+     int   * x_qs = (int   *)  x_tile;
+     half2 * x_dm = (half2 *) (x_qs + txs.qs);
+-#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE)  || defined(AMD_WMMA_AVAILABLE)
++#endif // defined(AMD_MFMA_AVAILABLE) || (defined(TURING_MMA_AVAILABLE) && !defined(GGML_CUDA_FORCE_DP4A_MMQ))  || defined(AMD_WMMA_AVAILABLE)
+ 
+     constexpr int threads_per_row = MMQ_ITER_K / (4 * QR4_1);
+     constexpr int nrows = warp_size / threads_per_row;
+@@ -326,12 +326,12 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+         const block_q4_1 * bxi = (const block_q4_1 *) x + kbx0 + i*stride + kbx;
+         const int qs0 = get_int_b4(bxi->qs, kqsx);
+ 
+-#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
++#if defined(AMD_MFMA_AVAILABLE) || (defined(TURING_MMA_AVAILABLE) && !defined(GGML_CUDA_FORCE_DP4A_MMQ)) || defined(AMD_WMMA_AVAILABLE)
+         x_qs[i*sram_stride + kbx*(2*QI4_1) + kqsx + 0]     = (qs0 >> 0) & 0x0F0F0F0F;
+         x_qs[i*sram_stride + kbx*(2*QI4_1) + kqsx + QI4_1] = (qs0 >> 4) & 0x0F0F0F0F;
+ #else
+         x_qs[i*(MMQ_TILE_NE_K + 1) + txi] = qs0;
+-#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
++#endif // defined(AMD_MFMA_AVAILABLE) || (defined(TURING_MMA_AVAILABLE) && !defined(GGML_CUDA_FORCE_DP4A_MMQ)) || defined(AMD_WMMA_AVAILABLE)
+     }
+ 
+     constexpr int blocks_per_tile_x_row = MMQ_TILE_NE_K / QI4_1;
+@@ -348,11 +348,11 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+ 
+         const block_q4_1 * bxi = (const block_q4_1 *) x + kbx0 + i*stride + kbxd;
+ 
+-#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
++#if defined(AMD_MFMA_AVAILABLE) || (defined(TURING_MMA_AVAILABLE) && !defined(GGML_CUDA_FORCE_DP4A_MMQ)) || defined(AMD_WMMA_AVAILABLE)
+         x_dm[i*sram_stride                     + kbxd] = bxi->dm;
+ #else
+         x_dm[i*(MMQ_TILE_NE_K/QI4_1) + i/QI4_1 + kbxd] = bxi->dm;
+-#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
++#endif // defined(AMD_MFMA_AVAILABLE) || (defined(TURING_MMA_AVAILABLE) && !defined(GGML_CUDA_FORCE_DP4A_MMQ)) || defined(AMD_WMMA_AVAILABLE)
+     }
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/mmq-vec-dot.cuh b/ggml/src/ggml-cuda/mmq-vec-dot.cuh
+index 0068cb9..1c8ce05 100644
+--- a/ggml/src/ggml-cuda/mmq-vec-dot.cuh
++++ b/ggml/src/ggml-cuda/mmq-vec-dot.cuh
+@@ -526,7 +526,7 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __de
+             }
+         }
+     }
+-#elif defined(TURING_MMA_AVAILABLE)
++#elif (defined(TURING_MMA_AVAILABLE) && !defined(GGML_CUDA_FORCE_DP4A_MMQ))
+ 
+     typedef tile<16, 4, int> tile_A;
+     typedef tile<16, 8, int> tile_A_8;
+@@ -743,7 +743,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+             }
+         }
+     }
+-#elif defined(TURING_MMA_AVAILABLE)
++#elif (defined(TURING_MMA_AVAILABLE) && !defined(GGML_CUDA_FORCE_DP4A_MMQ))
+ 
+     typedef tile<16, 4, int> tile_A;
+     typedef tile<16, 8, int> tile_A_8;
+@@ -1061,7 +1061,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+             }
+         }
+     }
+-#elif defined(TURING_MMA_AVAILABLE)
++#elif (defined(TURING_MMA_AVAILABLE) && !defined(GGML_CUDA_FORCE_DP4A_MMQ))
+ 
+     typedef tile<16, 4, int> tile_A;
+     typedef tile< 8, 4, int> tile_B;
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index 988b2ee..3954d61 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -7,85 +7,96 @@
+ #include <climits>
+ #include <cstdint>
+ 
++template <ggml_type type, ggml_prec prec_src1>
++static void mul_mat_q_case_dispatch(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const bool use_dp4a) {
++    if (use_dp4a) {
++        mul_mat_q_case_dp4a<type, prec_src1>(ctx, args, stream);
++    } else {
++        mul_mat_q_case<type, prec_src1>(ctx, args, stream);
++    }
++}
++
+ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
++    const auto & dev = ggml_cuda_info().devices[ctx.device];
++    const bool use_dp4a = turing_mma_available(dev.cc) && !dev.has_tensor_cores;
+     switch (args.type_x) {
+         case GGML_TYPE_Q1_0:
+-            mul_mat_q_case<GGML_TYPE_Q1_0, GGML_PREC_Q8>(ctx, args, stream);
++            mul_mat_q_case_dispatch<GGML_TYPE_Q1_0, GGML_PREC_Q8>(ctx, args, stream, use_dp4a);
+             break;
+         case GGML_TYPE_Q2_0:
+-            mul_mat_q_case<GGML_TYPE_Q2_0, GGML_PREC_Q8>(ctx, args, stream);
++            mul_mat_q_case_dispatch<GGML_TYPE_Q2_0, GGML_PREC_Q8>(ctx, args, stream, use_dp4a);
+             break;
+         case GGML_TYPE_Q4_0:
+-            mul_mat_q_case<GGML_TYPE_Q4_0, GGML_PREC_Q8>(ctx, args, stream);
++            mul_mat_q_case_dispatch<GGML_TYPE_Q4_0, GGML_PREC_Q8>(ctx, args, stream, use_dp4a);
+             break;
+         case GGML_TYPE_Q4_1:
+-            mul_mat_q_case<GGML_TYPE_Q4_1, GGML_PREC_Q8>(ctx, args, stream);
++            mul_mat_q_case_dispatch<GGML_TYPE_Q4_1, GGML_PREC_Q8>(ctx, args, stream, use_dp4a);
+             break;
+         case GGML_TYPE_Q5_0:
+-            mul_mat_q_case<GGML_TYPE_Q5_0, GGML_PREC_Q8>(ctx, args, stream);
++            mul_mat_q_case_dispatch<GGML_TYPE_Q5_0, GGML_PREC_Q8>(ctx, args, stream, use_dp4a);
+             break;
+         case GGML_TYPE_Q5_1:
+-            mul_mat_q_case<GGML_TYPE_Q5_1, GGML_PREC_Q8>(ctx, args, stream);
++            mul_mat_q_case_dispatch<GGML_TYPE_Q5_1, GGML_PREC_Q8>(ctx, args, stream, use_dp4a);
+             break;
+         case GGML_TYPE_Q8_0:
+-            mul_mat_q_case<GGML_TYPE_Q8_0, GGML_PREC_Q8>(ctx, args, stream);
++            mul_mat_q_case_dispatch<GGML_TYPE_Q8_0, GGML_PREC_Q8>(ctx, args, stream, use_dp4a);
+             break;
+ // -----------------------------------------------------------------------
+         case GGML_TYPE_Q2_K:
+-            mul_mat_q_case<GGML_TYPE_Q2_K, GGML_PREC_Q8>(ctx, args, stream);
++            mul_mat_q_case_dispatch<GGML_TYPE_Q2_K, GGML_PREC_Q8>(ctx, args, stream, use_dp4a);
+             break;
+         case GGML_TYPE_Q3_K:
+-            mul_mat_q_case<GGML_TYPE_Q3_K, GGML_PREC_Q8>(ctx, args, stream);
++            mul_mat_q_case_dispatch<GGML_TYPE_Q3_K, GGML_PREC_Q8>(ctx, args, stream, use_dp4a);
+             break;
+         case GGML_TYPE_Q4_K:
+-            mul_mat_q_case<GGML_TYPE_Q4_K, GGML_PREC_Q8>(ctx, args, stream);
++            mul_mat_q_case_dispatch<GGML_TYPE_Q4_K, GGML_PREC_Q8>(ctx, args, stream, use_dp4a);
+             break;
+         case GGML_TYPE_Q5_K:
+-            mul_mat_q_case<GGML_TYPE_Q5_K, GGML_PREC_Q8>(ctx, args, stream);
++            mul_mat_q_case_dispatch<GGML_TYPE_Q5_K, GGML_PREC_Q8>(ctx, args, stream, use_dp4a);
+             break;
+         case GGML_TYPE_Q6_K:
+-            mul_mat_q_case<GGML_TYPE_Q6_K, GGML_PREC_Q8>(ctx, args, stream);
++            mul_mat_q_case_dispatch<GGML_TYPE_Q6_K, GGML_PREC_Q8>(ctx, args, stream, use_dp4a);
+             break;
+ // -----------------------------------------------------------------------
+         case GGML_TYPE_IQ1_S:
+-            mul_mat_q_case<GGML_TYPE_IQ1_S, GGML_PREC_Q8>(ctx, args, stream);
++            mul_mat_q_case_dispatch<GGML_TYPE_IQ1_S, GGML_PREC_Q8>(ctx, args, stream, use_dp4a);
+             break;
+         case GGML_TYPE_IQ2_XXS:
+-            mul_mat_q_case<GGML_TYPE_IQ2_XXS, GGML_PREC_Q8>(ctx, args, stream);
++            mul_mat_q_case_dispatch<GGML_TYPE_IQ2_XXS, GGML_PREC_Q8>(ctx, args, stream, use_dp4a);
+             break;
+         case GGML_TYPE_IQ2_XS:
+-            mul_mat_q_case<GGML_TYPE_IQ2_XS, GGML_PREC_Q8>(ctx, args, stream);
++            mul_mat_q_case_dispatch<GGML_TYPE_IQ2_XS, GGML_PREC_Q8>(ctx, args, stream, use_dp4a);
+             break;
+         case GGML_TYPE_IQ2_S:
+-            mul_mat_q_case<GGML_TYPE_IQ2_S, GGML_PREC_Q8>(ctx, args, stream);
++            mul_mat_q_case_dispatch<GGML_TYPE_IQ2_S, GGML_PREC_Q8>(ctx, args, stream, use_dp4a);
+             break;
+         case GGML_TYPE_IQ3_XXS:
+-            mul_mat_q_case<GGML_TYPE_IQ3_XXS, GGML_PREC_Q8>(ctx, args, stream);
++            mul_mat_q_case_dispatch<GGML_TYPE_IQ3_XXS, GGML_PREC_Q8>(ctx, args, stream, use_dp4a);
+             break;
+         case GGML_TYPE_IQ3_S:
+-            mul_mat_q_case<GGML_TYPE_IQ3_S, GGML_PREC_Q8>(ctx, args, stream);
++            mul_mat_q_case_dispatch<GGML_TYPE_IQ3_S, GGML_PREC_Q8>(ctx, args, stream, use_dp4a);
+             break;
+         case GGML_TYPE_IQ4_XS:
+-            mul_mat_q_case<GGML_TYPE_IQ4_XS, GGML_PREC_Q8>(ctx, args, stream);
++            mul_mat_q_case_dispatch<GGML_TYPE_IQ4_XS, GGML_PREC_Q8>(ctx, args, stream, use_dp4a);
+             break;
+         case GGML_TYPE_IQ4_NL:
+-            mul_mat_q_case<GGML_TYPE_IQ4_NL, GGML_PREC_Q8>(ctx, args, stream);
++            mul_mat_q_case_dispatch<GGML_TYPE_IQ4_NL, GGML_PREC_Q8>(ctx, args, stream, use_dp4a);
+             break;
+ // -----------------------------------------------------------------------
+         case GGML_TYPE_MXFP4:
+             // src1 at Q4 uses the native FP4 instructions, which are Blackwell-only
+             if (prec_src1 == GGML_PREC_Q4) {
+-                mul_mat_q_case<GGML_TYPE_MXFP4, GGML_PREC_Q4>(ctx, args, stream);
++                mul_mat_q_case_dispatch<GGML_TYPE_MXFP4, GGML_PREC_Q4>(ctx, args, stream, use_dp4a);
+                 break;
+             }
+-            mul_mat_q_case<GGML_TYPE_MXFP4, GGML_PREC_Q8>(ctx, args, stream);
++            mul_mat_q_case_dispatch<GGML_TYPE_MXFP4, GGML_PREC_Q8>(ctx, args, stream, use_dp4a);
+             break;
+         case GGML_TYPE_NVFP4:
+             if (prec_src1 == GGML_PREC_Q4) {
+-                mul_mat_q_case<GGML_TYPE_NVFP4, GGML_PREC_Q4>(ctx, args, stream);
++                mul_mat_q_case_dispatch<GGML_TYPE_NVFP4, GGML_PREC_Q4>(ctx, args, stream, use_dp4a);
+                 break;
+             }
+-            mul_mat_q_case<GGML_TYPE_NVFP4, GGML_PREC_Q8>(ctx, args, stream);
++            mul_mat_q_case_dispatch<GGML_TYPE_NVFP4, GGML_PREC_Q8>(ctx, args, stream, use_dp4a);
+             break;
+         default:
+             GGML_ABORT("fatal error");
+@@ -147,7 +158,7 @@ static int ggml_cuda_mmq_get_J_best(
+     int ntiles_J_best = INT_MAX;
+ 
+     for (int J = 8; J <= 128 && ntiles_J_best > 1; J += 8) {
+-        const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
++        const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config_runtime(type, J, fallback, cc, prec_src1);
+         if (config.type == GGML_TYPE_COUNT) {
+             continue;
+         }
+@@ -550,7 +561,7 @@ bool ggml_cuda_mmq_fusion_is_efficient(
+     if (J_best == 0) {
+         return false;
+     }
+-    const int64_t nrows_tile = ggml_cuda_mmq_get_config(type, J_best, fallback, cc, prec_src1).I / 2;
++    const int64_t nrows_tile = ggml_cuda_mmq_get_config_runtime(type, J_best, fallback, cc, prec_src1).I / 2;
+     const int64_t ntiles     = (ncols + J_best - 1)/J_best * ((nrows_x + nrows_tile - 1)/nrows_tile) * nchannels;
+     // Same condition as launch_mul_mat_q uses to run the stream-k kernel with one block per tile.
+     const int64_t tiles_nwaves             = (ntiles + nsm - 1) / nsm;
+diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
+index 7324320..beb7a3c 100644
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -595,7 +595,7 @@ static __global__ void mul_mat_q(
+         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
+         const uint3 ntj, const uint3 ntizw, const ggml_type type_dst) {
+ 
+-#ifdef TURING_MMA_AVAILABLE
++#if defined(TURING_MMA_AVAILABLE) && !defined(GGML_CUDA_FORCE_DP4A_MMQ)
+     constexpr bool fusion_available = true;
+ #else
+     constexpr bool fusion_available = false;
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-iq1_s.cu b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-iq1_s.cu
+new file mode 100644
+index 0000000..55dd0d9
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-iq1_s.cu
+@@ -0,0 +1,10 @@
++// DP4A-only MMQ instances for sm_75 GPUs without tensor cores (GTX 16xx, MX450, MX550).
++// The normal mmq-instance-*.cu files contain the MMA path used on GPUs with tensor cores.
++#define GGML_CUDA_MMQ_DP4A_INSTANCE 1
++#define GGML_CUDA_FORCE_DP4A_MMQ 1
++#define mul_mat_q_case mul_mat_q_case_dp4a
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
++#include "mmq-instance-iq1_s.cu"
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-iq2_s.cu b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-iq2_s.cu
+new file mode 100644
+index 0000000..5f38af5
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-iq2_s.cu
+@@ -0,0 +1,10 @@
++// DP4A-only MMQ instances for sm_75 GPUs without tensor cores (GTX 16xx, MX450, MX550).
++// The normal mmq-instance-*.cu files contain the MMA path used on GPUs with tensor cores.
++#define GGML_CUDA_MMQ_DP4A_INSTANCE 1
++#define GGML_CUDA_FORCE_DP4A_MMQ 1
++#define mul_mat_q_case mul_mat_q_case_dp4a
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
++#include "mmq-instance-iq2_s.cu"
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-iq2_xs.cu b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-iq2_xs.cu
+new file mode 100644
+index 0000000..369d7f8
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-iq2_xs.cu
+@@ -0,0 +1,10 @@
++// DP4A-only MMQ instances for sm_75 GPUs without tensor cores (GTX 16xx, MX450, MX550).
++// The normal mmq-instance-*.cu files contain the MMA path used on GPUs with tensor cores.
++#define GGML_CUDA_MMQ_DP4A_INSTANCE 1
++#define GGML_CUDA_FORCE_DP4A_MMQ 1
++#define mul_mat_q_case mul_mat_q_case_dp4a
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
++#include "mmq-instance-iq2_xs.cu"
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-iq2_xxs.cu b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-iq2_xxs.cu
+new file mode 100644
+index 0000000..c617f10
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-iq2_xxs.cu
+@@ -0,0 +1,10 @@
++// DP4A-only MMQ instances for sm_75 GPUs without tensor cores (GTX 16xx, MX450, MX550).
++// The normal mmq-instance-*.cu files contain the MMA path used on GPUs with tensor cores.
++#define GGML_CUDA_MMQ_DP4A_INSTANCE 1
++#define GGML_CUDA_FORCE_DP4A_MMQ 1
++#define mul_mat_q_case mul_mat_q_case_dp4a
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
++#include "mmq-instance-iq2_xxs.cu"
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-iq3_s.cu b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-iq3_s.cu
+new file mode 100644
+index 0000000..5d8af3d
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-iq3_s.cu
+@@ -0,0 +1,10 @@
++// DP4A-only MMQ instances for sm_75 GPUs without tensor cores (GTX 16xx, MX450, MX550).
++// The normal mmq-instance-*.cu files contain the MMA path used on GPUs with tensor cores.
++#define GGML_CUDA_MMQ_DP4A_INSTANCE 1
++#define GGML_CUDA_FORCE_DP4A_MMQ 1
++#define mul_mat_q_case mul_mat_q_case_dp4a
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
++#include "mmq-instance-iq3_s.cu"
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-iq3_xxs.cu b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-iq3_xxs.cu
+new file mode 100644
+index 0000000..c6d536f
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-iq3_xxs.cu
+@@ -0,0 +1,10 @@
++// DP4A-only MMQ instances for sm_75 GPUs without tensor cores (GTX 16xx, MX450, MX550).
++// The normal mmq-instance-*.cu files contain the MMA path used on GPUs with tensor cores.
++#define GGML_CUDA_MMQ_DP4A_INSTANCE 1
++#define GGML_CUDA_FORCE_DP4A_MMQ 1
++#define mul_mat_q_case mul_mat_q_case_dp4a
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
++#include "mmq-instance-iq3_xxs.cu"
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-iq4_nl.cu b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-iq4_nl.cu
+new file mode 100644
+index 0000000..95d4314
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-iq4_nl.cu
+@@ -0,0 +1,10 @@
++// DP4A-only MMQ instances for sm_75 GPUs without tensor cores (GTX 16xx, MX450, MX550).
++// The normal mmq-instance-*.cu files contain the MMA path used on GPUs with tensor cores.
++#define GGML_CUDA_MMQ_DP4A_INSTANCE 1
++#define GGML_CUDA_FORCE_DP4A_MMQ 1
++#define mul_mat_q_case mul_mat_q_case_dp4a
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
++#include "mmq-instance-iq4_nl.cu"
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-iq4_xs.cu b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-iq4_xs.cu
+new file mode 100644
+index 0000000..3bdf688
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-iq4_xs.cu
+@@ -0,0 +1,10 @@
++// DP4A-only MMQ instances for sm_75 GPUs without tensor cores (GTX 16xx, MX450, MX550).
++// The normal mmq-instance-*.cu files contain the MMA path used on GPUs with tensor cores.
++#define GGML_CUDA_MMQ_DP4A_INSTANCE 1
++#define GGML_CUDA_FORCE_DP4A_MMQ 1
++#define mul_mat_q_case mul_mat_q_case_dp4a
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
++#include "mmq-instance-iq4_xs.cu"
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-mxfp4.cu b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-mxfp4.cu
+new file mode 100644
+index 0000000..509469e
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-mxfp4.cu
+@@ -0,0 +1,10 @@
++// DP4A-only MMQ instances for sm_75 GPUs without tensor cores (GTX 16xx, MX450, MX550).
++// The normal mmq-instance-*.cu files contain the MMA path used on GPUs with tensor cores.
++#define GGML_CUDA_MMQ_DP4A_INSTANCE 1
++#define GGML_CUDA_FORCE_DP4A_MMQ 1
++#define mul_mat_q_case mul_mat_q_case_dp4a
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
++#include "mmq-instance-mxfp4.cu"
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-nvfp4.cu b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-nvfp4.cu
+new file mode 100644
+index 0000000..05cc1e8
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-nvfp4.cu
+@@ -0,0 +1,10 @@
++// DP4A-only MMQ instances for sm_75 GPUs without tensor cores (GTX 16xx, MX450, MX550).
++// The normal mmq-instance-*.cu files contain the MMA path used on GPUs with tensor cores.
++#define GGML_CUDA_MMQ_DP4A_INSTANCE 1
++#define GGML_CUDA_FORCE_DP4A_MMQ 1
++#define mul_mat_q_case mul_mat_q_case_dp4a
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
++#include "mmq-instance-nvfp4.cu"
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q1_0.cu b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q1_0.cu
+new file mode 100644
+index 0000000..fdd5fbc
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q1_0.cu
+@@ -0,0 +1,10 @@
++// DP4A-only MMQ instances for sm_75 GPUs without tensor cores (GTX 16xx, MX450, MX550).
++// The normal mmq-instance-*.cu files contain the MMA path used on GPUs with tensor cores.
++#define GGML_CUDA_MMQ_DP4A_INSTANCE 1
++#define GGML_CUDA_FORCE_DP4A_MMQ 1
++#define mul_mat_q_case mul_mat_q_case_dp4a
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
++#include "mmq-instance-q1_0.cu"
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q2_0.cu b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q2_0.cu
+new file mode 100644
+index 0000000..8040d4f
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q2_0.cu
+@@ -0,0 +1,10 @@
++// DP4A-only MMQ instances for sm_75 GPUs without tensor cores (GTX 16xx, MX450, MX550).
++// The normal mmq-instance-*.cu files contain the MMA path used on GPUs with tensor cores.
++#define GGML_CUDA_MMQ_DP4A_INSTANCE 1
++#define GGML_CUDA_FORCE_DP4A_MMQ 1
++#define mul_mat_q_case mul_mat_q_case_dp4a
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
++#include "mmq-instance-q2_0.cu"
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q2_k.cu b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q2_k.cu
+new file mode 100644
+index 0000000..8b93c0d
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q2_k.cu
+@@ -0,0 +1,10 @@
++// DP4A-only MMQ instances for sm_75 GPUs without tensor cores (GTX 16xx, MX450, MX550).
++// The normal mmq-instance-*.cu files contain the MMA path used on GPUs with tensor cores.
++#define GGML_CUDA_MMQ_DP4A_INSTANCE 1
++#define GGML_CUDA_FORCE_DP4A_MMQ 1
++#define mul_mat_q_case mul_mat_q_case_dp4a
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
++#include "mmq-instance-q2_k.cu"
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q3_k.cu b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q3_k.cu
+new file mode 100644
+index 0000000..cd97ec2
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q3_k.cu
+@@ -0,0 +1,10 @@
++// DP4A-only MMQ instances for sm_75 GPUs without tensor cores (GTX 16xx, MX450, MX550).
++// The normal mmq-instance-*.cu files contain the MMA path used on GPUs with tensor cores.
++#define GGML_CUDA_MMQ_DP4A_INSTANCE 1
++#define GGML_CUDA_FORCE_DP4A_MMQ 1
++#define mul_mat_q_case mul_mat_q_case_dp4a
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
++#include "mmq-instance-q3_k.cu"
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q4_0.cu b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q4_0.cu
+new file mode 100644
+index 0000000..3281ab0
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q4_0.cu
+@@ -0,0 +1,10 @@
++// DP4A-only MMQ instances for sm_75 GPUs without tensor cores (GTX 16xx, MX450, MX550).
++// The normal mmq-instance-*.cu files contain the MMA path used on GPUs with tensor cores.
++#define GGML_CUDA_MMQ_DP4A_INSTANCE 1
++#define GGML_CUDA_FORCE_DP4A_MMQ 1
++#define mul_mat_q_case mul_mat_q_case_dp4a
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
++#include "mmq-instance-q4_0.cu"
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q4_1.cu b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q4_1.cu
+new file mode 100644
+index 0000000..e36fc5a
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q4_1.cu
+@@ -0,0 +1,10 @@
++// DP4A-only MMQ instances for sm_75 GPUs without tensor cores (GTX 16xx, MX450, MX550).
++// The normal mmq-instance-*.cu files contain the MMA path used on GPUs with tensor cores.
++#define GGML_CUDA_MMQ_DP4A_INSTANCE 1
++#define GGML_CUDA_FORCE_DP4A_MMQ 1
++#define mul_mat_q_case mul_mat_q_case_dp4a
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
++#include "mmq-instance-q4_1.cu"
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q4_k.cu b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q4_k.cu
+new file mode 100644
+index 0000000..eaeb127
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q4_k.cu
+@@ -0,0 +1,10 @@
++// DP4A-only MMQ instances for sm_75 GPUs without tensor cores (GTX 16xx, MX450, MX550).
++// The normal mmq-instance-*.cu files contain the MMA path used on GPUs with tensor cores.
++#define GGML_CUDA_MMQ_DP4A_INSTANCE 1
++#define GGML_CUDA_FORCE_DP4A_MMQ 1
++#define mul_mat_q_case mul_mat_q_case_dp4a
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
++#include "mmq-instance-q4_k.cu"
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q5_0.cu b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q5_0.cu
+new file mode 100644
+index 0000000..7e02db5
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q5_0.cu
+@@ -0,0 +1,10 @@
++// DP4A-only MMQ instances for sm_75 GPUs without tensor cores (GTX 16xx, MX450, MX550).
++// The normal mmq-instance-*.cu files contain the MMA path used on GPUs with tensor cores.
++#define GGML_CUDA_MMQ_DP4A_INSTANCE 1
++#define GGML_CUDA_FORCE_DP4A_MMQ 1
++#define mul_mat_q_case mul_mat_q_case_dp4a
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
++#include "mmq-instance-q5_0.cu"
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q5_1.cu b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q5_1.cu
+new file mode 100644
+index 0000000..6c88753
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q5_1.cu
+@@ -0,0 +1,10 @@
++// DP4A-only MMQ instances for sm_75 GPUs without tensor cores (GTX 16xx, MX450, MX550).
++// The normal mmq-instance-*.cu files contain the MMA path used on GPUs with tensor cores.
++#define GGML_CUDA_MMQ_DP4A_INSTANCE 1
++#define GGML_CUDA_FORCE_DP4A_MMQ 1
++#define mul_mat_q_case mul_mat_q_case_dp4a
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
++#include "mmq-instance-q5_1.cu"
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q5_k.cu b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q5_k.cu
+new file mode 100644
+index 0000000..a4feefa
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q5_k.cu
+@@ -0,0 +1,10 @@
++// DP4A-only MMQ instances for sm_75 GPUs without tensor cores (GTX 16xx, MX450, MX550).
++// The normal mmq-instance-*.cu files contain the MMA path used on GPUs with tensor cores.
++#define GGML_CUDA_MMQ_DP4A_INSTANCE 1
++#define GGML_CUDA_FORCE_DP4A_MMQ 1
++#define mul_mat_q_case mul_mat_q_case_dp4a
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
++#include "mmq-instance-q5_k.cu"
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q6_k.cu b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q6_k.cu
+new file mode 100644
+index 0000000..4ab57c1
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q6_k.cu
+@@ -0,0 +1,10 @@
++// DP4A-only MMQ instances for sm_75 GPUs without tensor cores (GTX 16xx, MX450, MX550).
++// The normal mmq-instance-*.cu files contain the MMA path used on GPUs with tensor cores.
++#define GGML_CUDA_MMQ_DP4A_INSTANCE 1
++#define GGML_CUDA_FORCE_DP4A_MMQ 1
++#define mul_mat_q_case mul_mat_q_case_dp4a
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
++#include "mmq-instance-q6_k.cu"
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q8_0.cu b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q8_0.cu
+new file mode 100644
+index 0000000..86f62ef
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-q8_0.cu
+@@ -0,0 +1,10 @@
++// DP4A-only MMQ instances for sm_75 GPUs without tensor cores (GTX 16xx, MX450, MX550).
++// The normal mmq-instance-*.cu files contain the MMA path used on GPUs with tensor cores.
++#define GGML_CUDA_MMQ_DP4A_INSTANCE 1
++#define GGML_CUDA_FORCE_DP4A_MMQ 1
++#define mul_mat_q_case mul_mat_q_case_dp4a
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
++#include "mmq-instance-q8_0.cu"
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-tq1_0.cu b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-tq1_0.cu
+new file mode 100644
+index 0000000..f99f3b9
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-tq1_0.cu
+@@ -0,0 +1,10 @@
++// DP4A-only MMQ instances for sm_75 GPUs without tensor cores (GTX 16xx, MX450, MX550).
++// The normal mmq-instance-*.cu files contain the MMA path used on GPUs with tensor cores.
++#define GGML_CUDA_MMQ_DP4A_INSTANCE 1
++#define GGML_CUDA_FORCE_DP4A_MMQ 1
++#define mul_mat_q_case mul_mat_q_case_dp4a
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
++#include "mmq-instance-tq1_0.cu"
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-tq2_0.cu b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-tq2_0.cu
+new file mode 100644
+index 0000000..43b0e70
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-tq2_0.cu
+@@ -0,0 +1,10 @@
++// DP4A-only MMQ instances for sm_75 GPUs without tensor cores (GTX 16xx, MX450, MX550).
++// The normal mmq-instance-*.cu files contain the MMA path used on GPUs with tensor cores.
++#define GGML_CUDA_MMQ_DP4A_INSTANCE 1
++#define GGML_CUDA_FORCE_DP4A_MMQ 1
++#define mul_mat_q_case mul_mat_q_case_dp4a
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
++#include "mmq-instance-tq2_0.cu"
