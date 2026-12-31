@@ -1,0 +1,36 @@
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
++#include "mmq-instance-q8_0.cu"
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-tq1_0.cu b/ggml/src/g
+new file mode 100644
+index 0000000..f99f3b9
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-tq1_0.cu
+@@ -0,0 +1,10 @@
++// DP4A-only MMQ instances for sm_75 GPUs without tensor cores (GTX 16xx, MX450, MX550).
++// The normal mmq-instance-*.cu files contain the MMA path used on GPUs with tensor cores
++#define GGML_CUDA_MMQ_DP4A_INSTANCE 1
++#define GGML_CUDA_FORCE_DP4A_MMQ 1
++#define mul_mat_q_case mul_mat_q_case_dp4a
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
++#include "mmq-instance-tq1_0.cu"
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-tq2_0.cu b/ggml/src/g
+new file mode 100644
+index 0000000..43b0e70
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/mmq-dp4a-instance-tq2_0.cu
+@@ -0,0 +1,10 @@
++// DP4A-only MMQ instances for sm_75 GPUs without tensor cores (GTX 16xx, MX450, MX550).
++// The normal mmq-instance-*.cu files contain the MMA path used on GPUs with tensor cores
++#define GGML_CUDA_MMQ_DP4A_INSTANCE 1
++#define GGML_CUDA_FORCE_DP4A_MMQ 1
++#define mul_mat_q_case mul_mat_q_case_dp4a
++#define mul_mat_q_switch_J mul_mat_q_switch_J_dp4a
++#define mul_mat_q mul_mat_q_dp4a
++#define mul_mat_q_stream_k_fixup mul_mat_q_stream_k_fixup_dp4a
++#define mul_mat_q_kq_pipe_moe mul_mat_q_kq_pipe_moe_dp4a
