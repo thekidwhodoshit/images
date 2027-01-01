@@ -1,0 +1,97 @@
+name: llama-cpp-avx2
+
+# The AVX2 baseline image: the same llama.cpp PR #33774 head (786dc78) that
+# pr33774-786dc78 built for the retired Xeon (AVX/F16C only), now compiled
+# with AVX2/FMA/BMI2 for node0's i5-10400 (Comet Lake, model 165). Keep this
+# lane boring: nothing but the CPU flags change from pr33774-786dc78, so the
+# A/B is against the pre-2027-01 image in GHCR and the two thread sweeps
+# (SSE build measured 2027-01-01, peak 18.06 gen t/s at -t 6). The source
+# comes from ggml-org/llama.cpp refs/pull/33774/head, which is where the
+# pr33774-786dc78 build took it from. Built on the push that adds this file
+# and by hand afterwards (workflow_dispatch); the pin is checked by the
+# Dockerfile.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/llama-cpp-avx2.yml"
+  workflow_dispatch:
+
+env:
+  LLAMA_CPP_REPO: "ggml-org/llama.cpp"
+  LLAMA_CPP_REF: "refs/pull/33774/head"
+  LLAMA_CPP_COMMIT: "786dc78b83bb66d69dc927458763d3e20db746c8"
+  LLAMA_CPP_LABEL: "pr33774-786dc78-avx2"
+  CUDA_ARCH: "75"
+  REGISTRY: ghcr.io
+  IMAGE: thekidwhodoshit/images
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@v5
+
+      # The runner image preloads Android SDK, Haskell, .NET and Swift; the
+      # CUDA devel image needs more than the 14 GB that is left without this.
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}"
+
+      - name: Require a pinned commit
+        run: test -n "$LLAMA_CPP_COMMIT" || { echo "LLAMA_CPP_COMMIT is empty"; exit 1; }
+
+      - name: Log in to the registry
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login "$REGISTRY" -u "${{ github.actor }}" --password-stdin
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push
+        run: |
+          set -o pipefail
+          docker buildx build --push \
+            --build-arg "LLAMA_CPP_REPO=$LLAMA_CPP_REPO" \
+            --build-arg "LLAMA_CPP_REF=$LLAMA_CPP_REF" \
+            --build-arg "LLAMA_CPP_COMMIT=$LLAMA_CPP_COMMIT" \
+            --build-arg "CUDA_ARCH=$CUDA_ARCH" \
+            -t "$REGISTRY/$IMAGE/llama-cpp:$LLAMA_CPP_LABEL" \
+            llama-cpp 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      # One commit, no history, force-pushed: a sink, not a change. This
+      # workflow owns its own branch (logs-avx2): the master workflow
+      # force-pushes the whole `logs` tree. Read it with
+      # git show origin/logs-avx2:logs/latest.md.
+      - name: Publish the log
+        if: always()
+        run: |
+          {
+            echo "# build log"
+            echo
+            echo "- workflow: llama-cpp-avx2"
+            echo "- ref: $GITHUB_REF_NAME"
+            echo "- sha: $GITHUB_SHA"
+            echo "- run: $GITHUB_RUN_ID, attempt $GITHUB_RUN_ATTEMPT"
+            echo "- at: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo
+            echo '```'
+            if [ -s "$RUNNER_TEMP/build.log" ]; then
+              tail -c 60000 "$RUNNER_TEMP/build.log"
+            else
+              echo "(no output: the build step did not run)"
+            fi
+            echo '```'
+          } > "$RUNNER_TEMP/latest.md"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan logs
+          git rm -rf . --quiet
+          mkdir -p logs
+          cp "$RUNNER_TEMP/latest.md" logs/latest.md
+          git add logs
+          git commit --quiet -m "logs: run $GITHUB_RUN_ID on $GITHUB_REF_NAME"
+          git push --force origin HEAD:logs-avx2
