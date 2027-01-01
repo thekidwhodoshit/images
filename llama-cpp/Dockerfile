@@ -1,11 +1,14 @@
-# Built by the workflow on GitHub Actions because compute-node0 has no CUDA
-# toolkit and no room for one. The devel image exists only in the build stage;
-# the published image is the CUDA runtime base plus the two binaries, which is
-# what a run on node0 needs - the driver comes from the host.
+# Built by the workflow on GitHub Actions (ubuntu-latest, no GPU; the runner
+# only needs nvcc for the CUDA lane). The devel image exists only in the build
+# stage; the published image is the CUDA runtime base plus the binaries, which
+# is what a run on node0 needs - the driver comes from the host.
 #
-# Every ISA flag is pinned. GGML_NATIVE=OFF alone still selects the Haswell
-# baseline (AVX2, FMA, BMI2), and the Xeon E5-2697 v2 has SSE4.2, AVX and F16C
-# only - an AVX2 build dies with SIGILL there.
+# CPU target: node0's Intel Core i5-10400 (Comet Lake, model 165) -
+# AVX2/FMA/BMI2, no AVX-512 and no AVX-VNNI. GGML_NATIVE stays OFF because
+# ubuntu-latest runners rotate across AMD/Intel generations and would leak
+# AVX-512 (or newer) into the image; the flags are pinned to the target host.
+# The retired host (Xeon E5-2697 v2, AVX+F16C only) kept the pre-2027-01 image
+# tag in GHCR for A/B and rollback.
 
 ARG DEVEL_IMAGE=nvidia/cuda:12.8.1-devel-ubuntu24.04@sha256:520292dbb4f755fd360766059e62956e9379485d9e073bbd2f6e3c20c270ed66
 ARG RUNTIME_IMAGE=nvidia/cuda:12.8.1-runtime-ubuntu24.04@sha256:ebef3c171eeef0298e4eb2e4be843105edf3b8b0ac45e0b43acee358e8046867
@@ -34,6 +37,17 @@ ARG GGML_CUDA_FORCE_MMQ=
 # 0092-cuda-mmq-fused-gate-up-iq.patch: the fused gate/up/GLU MMQ path
 # extended to the IQ2/IQ3 expert types - this model's experts are IQ2_S.
 ARG LLAMA_CPP_PATCH_FILE=
+# CPU flags for the ggml-cpu target. The DEFAULTS matter: every lane in
+# .github/workflows shares this Dockerfile, and the flags must stay pinned to
+# what node0 (Comet Lake) executes. AVX-512 is explicitly OFF - Comet Lake
+# lacks it, and the CI runner would otherwise leak it in.
+ARG GGML_SSE42=ON
+ARG GGML_AVX=ON
+ARG GGML_F16C=ON
+ARG GGML_AVX2=ON
+ARG GGML_FMA=ON
+ARG GGML_BMI2=ON
+ARG GGML_AVX512=OFF
 
 FROM ${DEVEL_IMAGE} AS build
 
@@ -43,6 +57,13 @@ ARG LLAMA_CPP_REPO
 ARG CUDA_ARCH
 ARG GGML_CUDA_FORCE_MMQ
 ARG LLAMA_CPP_PATCH_FILE
+ARG GGML_SSE42
+ARG GGML_AVX
+ARG GGML_F16C
+ARG GGML_AVX2
+ARG GGML_FMA
+ARG GGML_BMI2
+ARG GGML_AVX512
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates git cmake ninja-build build-essential libcurl4-openssl-dev \
@@ -69,8 +90,9 @@ RUN ln -s /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/lib
 RUN cmake -S /src -B /src/build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
       -DGGML_NATIVE=OFF \
-      -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_F16C=ON \
-      -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_BMI2=OFF \
+      -DGGML_SSE42=${GGML_SSE42} -DGGML_AVX=${GGML_AVX} -DGGML_F16C=${GGML_F16C} \
+      -DGGML_AVX2=${GGML_AVX2} -DGGML_FMA=${GGML_FMA} -DGGML_BMI2=${GGML_BMI2} \
+      -DGGML_AVX512=${GGML_AVX512} \
       -DGGML_CPU_REPACK=ON \
       -DGGML_CUDA=ON \
       -DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCH} \
