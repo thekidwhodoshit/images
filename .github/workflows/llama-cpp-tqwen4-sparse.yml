@@ -2,16 +2,21 @@ name: llama-cpp-tqwen4-sparse
 
 # The D-015 `-c` continuation: the same T-Qwen4 image as llama-cpp-tqwen4
 # plus the vendored kv-offload-sparse port, so `-c 1048576` becomes a
-# question the card can answer. The patch is ggml-org PR-branch commit
+# question the card can answer. The patch is two ggml-org PR-branch commits
+# cherry-picked onto TernaryNet's tag `t-qwen4-v1.2-a76931e`
+# (commit `a76931ef4137bdf78d5442fc40f9fc8d98dcde3c`) and laid end to end:
 # `4f9740cb` ("llama : add --kv-offload-sparse and --cache-type-idx for
-# sparse-attention models") cherry-picked onto TernaryNet's tag
-# `t-qwen4-v1.2-a76931e` (commit `a76931ef4137bdf78d5442fc40f9fc8d98dcde3c`):
-# zero conflicts, 14 files, 138+/32-. The flag stores the sparse-attention
-# main KV in zero-copy host-mapped memory with the indexer on GPU, which is
-# what the 20,480 MiB f16 / 5,760 B/token refusals at 1M need. How it works:
-# llama-cpp/Dockerfile fetches the fork at the tag, applies this patch after
-# `git apply --check`, and the label is the -sparse sibling of
-# t-qwen4-v1.2-a76931e. Read the lane's log with
+# sparse-attention models", zero conflicts, 14 files, 138+/32-) for the
+# llama-side plumbing, and `0f328a31` "cuda : add zero-copy mapped host
+# buffer type and sparse KV attention offload" (resolved on the fork as
+# branch `cp3` = `757e45a4`, 8 ggml-cuda files, 1427+/36-, the deleted
+# common-context.cuh re-targeted onto common.cuh) for the device half the
+# v1 build was missing - v1 (run 53273935584) booted with "backend device
+# CUDA0 does not support zero-copy mapped KV buffers; falling back to
+# device VRAM". The two halves share no files and one build pushes both
+# the `-sparse` and the `-sparse-v2` label. How it works:
+# llama-cpp/Dockerfile fetches the fork at the tag, applies this patch
+# after `git apply --check`. Read the lane's log with
 # git show origin/logs-tqwen4-sparse:logs/latest.md.
 
 on:
@@ -28,6 +33,7 @@ env:
   LLAMA_CPP_COMMIT: "a76931ef4137bdf78d5442fc40f9fc8d98dcde3c"
   LLAMA_CPP_PATCH_FILE: "kv-offload-sparse-a76931e.patch"
   LLAMA_CPP_LABEL: "t-qwen4-v1.2-a76931e-sparse"
+  LLAMA_CPP_LABEL_V2: "t-qwen4-v1.2-a76931e-sparse-v2"
   CUDA_ARCH: "75"
   REGISTRY: ghcr.io
   IMAGE: thekidwhodoshit/images
@@ -65,6 +71,7 @@ jobs:
             --build-arg "LLAMA_CPP_COMMIT=$LLAMA_CPP_COMMIT" \
             --build-arg "LLAMA_CPP_PATCH_FILE=$LLAMA_CPP_PATCH_FILE" \
             -t "$REGISTRY/$IMAGE/llama-cpp:$LLAMA_CPP_LABEL" \
+            -t "$REGISTRY/$IMAGE/llama-cpp:$LLAMA_CPP_LABEL_V2" \
             llama-cpp 2>&1 | tee "$RUNNER_TEMP/build.log"
 
       # One commit, no history, force-pushed: a sink, not a change. This
