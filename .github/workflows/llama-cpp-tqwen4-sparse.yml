@@ -1,22 +1,25 @@
 name: llama-cpp-tqwen4-sparse
 
-# The D-015 `-c` continuation: the same T-Qwen4 image as llama-cpp-tqwen4
-# plus the vendored kv-offload-sparse port, so `-c 1048576` becomes a
-# question the card can answer. The patch is two ggml-org PR-branch commits
-# cherry-picked onto TernaryNet's tag `t-qwen4-v1.2-a76931e`
-# (commit `a76931ef4137bdf78d5442fc40f9fc8d98dcde3c`) and laid end to end:
-# `4f9740cb` ("llama : add --kv-offload-sparse and --cache-type-idx for
-# sparse-attention models", zero conflicts, 14 files, 138+/32-) for the
-# llama-side plumbing, and `0f328a31` "cuda : add zero-copy mapped host
-# buffer type and sparse KV attention offload" (resolved on the fork as
-# branch `cp3` = `757e45a4`, 8 ggml-cuda files, 1427+/36-, the deleted
-# common-context.cuh re-targeted onto common.cuh) for the device half the
-# v1 build was missing - v1 (run 53273935584) booted with "backend device
-# CUDA0 does not support zero-copy mapped KV buffers; falling back to
-# device VRAM". The two halves share no files and one build pushes both
-# the `-sparse` and the `-sparse-v2` label. How it works:
-# llama-cpp/Dockerfile fetches the fork at the tag, applies this patch
-# after `git apply --check`. Read the lane's log with
+# The D-015 `-c` continuation: the same T-Qwen4 image as llama-cpp-tqwen4,
+# the vendored kv-offload-sparse port (so `-c 1048576` becomes a question
+# the card can answer) and the disk prompt cache port. The patch is a
+# three-commit stack (branch `cq3`) of ggml-org commits cherry-picked onto
+# TernaryNet's tag `t-qwen4-v1.2-a76931e`
+# (commit `a76931ef4137bdf78d5442fc40f9fc8d98dcde3c`):
+# `4f9740cb` ("llama : add --kv-offload-sparse and --cache-type-idx",
+# 14 files) for the llama-side plumbing; `0f328a31` ("cuda : add
+# zero-copy mapped host buffer type and sparse KV attention offload",
+# the device half v1 was missing - v1 (run 53273935584) booted with
+# "backend device CUDA0 does not support zero-copy mapped KV buffers;
+# falling back to device VRAM"; the stack's copy = `43c2e06d`); and
+# `571cefad` ("server: implement disk cache (#32303)", 20 files,
+# 1732+/38-, four server/tests conflicts resolved upstream-side) that
+# brings --cache-disk/--cache-disk-max-size/--cache-disk-min-tokens
+# back - the tag already carries --cache-ram and --sleep-idle-seconds.
+# One build pushes three labels: `-sparse` and `-sparse-v2` (same
+# content as before) plus `-sparse-v3` (the same route plus the cache).
+# How it works: llama-cpp/Dockerfile fetches the fork at the tag,
+# applies this patch after `git apply --check`. Read the lane's log with
 # git show origin/logs-tqwen4-sparse:logs/latest.md.
 
 on:
@@ -34,6 +37,7 @@ env:
   LLAMA_CPP_PATCH_FILE: "kv-offload-sparse-a76931e.patch"
   LLAMA_CPP_LABEL: "t-qwen4-v1.2-a76931e-sparse"
   LLAMA_CPP_LABEL_V2: "t-qwen4-v1.2-a76931e-sparse-v2"
+  LLAMA_CPP_LABEL_V3: "t-qwen4-v1.2-a76931e-sparse-v3"
   CUDA_ARCH: "75"
   REGISTRY: ghcr.io
   IMAGE: thekidwhodoshit/images
@@ -72,6 +76,7 @@ jobs:
             --build-arg "LLAMA_CPP_PATCH_FILE=$LLAMA_CPP_PATCH_FILE" \
             -t "$REGISTRY/$IMAGE/llama-cpp:$LLAMA_CPP_LABEL" \
             -t "$REGISTRY/$IMAGE/llama-cpp:$LLAMA_CPP_LABEL_V2" \
+            -t "$REGISTRY/$IMAGE/llama-cpp:$LLAMA_CPP_LABEL_V3" \
             llama-cpp 2>&1 | tee "$RUNNER_TEMP/build.log"
 
       # One commit, no history, force-pushed: a sink, not a change. This
