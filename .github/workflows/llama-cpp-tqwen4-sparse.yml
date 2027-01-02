@@ -3,7 +3,9 @@ name: llama-cpp-tqwen4-sparse
 # The D-015 `-c` continuation: the same T-Qwen4 image as llama-cpp-tqwen4,
 # the vendored kv-offload-sparse port (so `-c 1048576` becomes a question
 # the card can answer) and the disk prompt cache port. The patch is a
-# three-commit stack (branch `cq3`) of ggml-org commits cherry-picked onto
+# stack (branch `cq3`: three cherry-picks plus the server-common fixup
+# the v3 CI caught - the fork's chained-hash helpers restored beside
+# upstream's prompt_hash) of ggml-org commits cherry-picked onto
 # TernaryNet's tag `t-qwen4-v1.2-a76931e`
 # (commit `a76931ef4137bdf78d5442fc40f9fc8d98dcde3c`):
 # `4f9740cb` ("llama : add --kv-offload-sparse and --cache-type-idx",
