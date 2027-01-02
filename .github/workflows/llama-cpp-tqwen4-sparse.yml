@@ -20,6 +20,15 @@ name: llama-cpp-tqwen4-sparse
 # back - the tag already carries --cache-ram and --sleep-idle-seconds.
 # One build pushes three labels: `-sparse` and `-sparse-v2` (same
 # content as before) plus `-sparse-v3` (the same route plus the cache).
+# The v4 build adds the compact pooled-only indexer: branch `cq4` ports
+# GBMilady's qwen4-hyperopt patch 0023 onto the same stack - the idx
+# cache's k becomes pooled-only [idx_dim, kv_size/4 + 128] plus a 4,096-row
+# raw ring, `state` save/read reconstructing the legacy raw|pooled format;
+# ON by default when n_seq_max == 1, `LLAMA_QSA_COMPACT_IDX=0` disables.
+# The point is the 1M line's `CUDA0 KV buffer` (the indexer, q4_0):
+# 1,440.00 MiB -> ~180 MiB. One build pushes four labels: `-sparse` and
+# `-sparse-v2`/`-sparse-v3` (same content) plus `-sparse-v4` (the same
+# route plus the compact indexer).
 # How it works: llama-cpp/Dockerfile fetches the fork at the tag,
 # applies this patch after `git apply --check`. Read the lane's log with
 # git show origin/logs-tqwen4-sparse:logs/latest.md.
@@ -40,6 +49,7 @@ env:
   LLAMA_CPP_LABEL: "t-qwen4-v1.2-a76931e-sparse"
   LLAMA_CPP_LABEL_V2: "t-qwen4-v1.2-a76931e-sparse-v2"
   LLAMA_CPP_LABEL_V3: "t-qwen4-v1.2-a76931e-sparse-v3"
+  LLAMA_CPP_LABEL_V4: "t-qwen4-v1.2-a76931e-sparse-v4"
   CUDA_ARCH: "75"
   REGISTRY: ghcr.io
   IMAGE: thekidwhodoshit/images
@@ -79,6 +89,7 @@ jobs:
             -t "$REGISTRY/$IMAGE/llama-cpp:$LLAMA_CPP_LABEL" \
             -t "$REGISTRY/$IMAGE/llama-cpp:$LLAMA_CPP_LABEL_V2" \
             -t "$REGISTRY/$IMAGE/llama-cpp:$LLAMA_CPP_LABEL_V3" \
+            -t "$REGISTRY/$IMAGE/llama-cpp:$LLAMA_CPP_LABEL_V4" \
             llama-cpp 2>&1 | tee "$RUNNER_TEMP/build.log"
 
       # One commit, no history, force-pushed: a sink, not a change. This
