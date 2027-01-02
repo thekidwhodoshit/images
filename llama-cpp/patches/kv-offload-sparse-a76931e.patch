@@ -3053,90 +3053,42 @@ index f43490ee..fed13f10 100644
  
  ### POST `/slots/{id_slot}?action=save`: Save the prompt cache of the specified slot to a file.
 diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
-index af3ecd6c..784e25b9 100644
+index af3ecd6c..00a35fc6 100644
 --- a/tools/server/server-common.cpp
 +++ b/tools/server/server-common.cpp
-@@ -901,64 +901,25 @@ size_t server_tokens::get_common_prefix(const server_tokens & b) const {
+@@ -901,6 +901,27 @@ size_t server_tokens::get_common_prefix(const server_tokens & b) const {
      return max_idx; // all tokens are equal
  }
  
--void server_tokens::update_hashes() {
--    const size_t n_blocks = tokens.size() / hash_block_size;
--
 +server_tokens::prompt_hash server_tokens::get_hash() const {
-     std::string buf;
-     const auto append = [&buf](const void * data, size_t len) {
-         buf.append((const char *) data, len);
-     };
- 
--    for (size_t k = hashes.size(); k < n_blocks; k++) {
--        const size_t i_begin = k * hash_block_size;
--        const size_t i_end   = i_begin + hash_block_size;
--
--        // the previous hash comes first, zeros for the first block
--        const prefix_hash prev = k > 0 ? hashes[k - 1] : prefix_hash{};
--
--        buf.clear();
--        append(prev.data(), prev.size());
--        append(tokens.data() + i_begin, hash_block_size * sizeof(llama_token));
--
--        // a media chunk is hashed in the block of its first token, it can span over many blocks
--        for (auto it = map_idx_to_media.lower_bound(i_begin); it != map_idx_to_media.end() && it->first < i_end; ++it) {
--            const std::string_view id = mtmd_input_chunk_get_id(it->second.get());
--            const uint64_t fields[]   = { it->first, mtmd_input_chunk_get_n_tokens(it->second.get()), id.size() };
--            append(fields, sizeof(fields));
--            append(id.data(), id.size());
--        }
--
--        hashes.push_back(hash_sha256(buf.data(), buf.size()));
--    }
--}
++    std::string buf;
++    const auto append = [&buf](const void * data, size_t len) {
++        buf.append((const char *) data, len);
++    };
++
 +    // the size first, so the media fields cannot pass for tokens
 +    const uint64_t n_tokens = tokens.size();
 +    append(&n_tokens, sizeof(n_tokens));
 +    append(tokens.data(), tokens.size() * sizeof(llama_token));
- 
--size_t server_tokens::get_common_prefix_lower(const std::vector<prefix_hash> & b_hashes) const {
--    const auto & a_hashes = hashes;
--
--    // a hash covers all the tokens before it, so the equal entries come first
--    size_t lo = 0;
--    size_t hi = std::min(a_hashes.size(), b_hashes.size());
--    while (lo < hi) {
--        const size_t mid = lo + (hi - lo) / 2;
--        if (a_hashes[mid] == b_hashes[mid]) {
--            lo = mid + 1;
--        } else {
--            hi = mid;
--        }
--    }
--
--    size_t n = lo * hash_block_size;
--
--    // do not cut a media chunk, go back to its start
--    auto it = map_idx_to_media.upper_bound(n);
--    if (it != map_idx_to_media.begin()) {
--        --it;
--        if (it->first < n && n < it->first + mtmd_input_chunk_get_n_tokens(it->second.get())) {
--            n = it->first;
--        }
++
 +    for (const auto & [idx, chunk] : map_idx_to_media) {
 +        const std::string_view id = mtmd_input_chunk_get_id(chunk.get());
 +        const uint64_t fields[]   = { idx, mtmd_input_chunk_get_n_tokens(chunk.get()), id.size() };
 +        append(fields, sizeof(fields));
 +        append(id.data(), id.size());
-     }
- 
--    return n;
++    }
++
 +    return hash_sha256(buf.data(), buf.size());
- }
++}
++
+ void server_tokens::update_hashes() {
+     const size_t n_blocks = tokens.size() / hash_block_size;
  
- common_chat_msg_spans server_tokens::find_message_spans(const common_chat_msg_delimiters & delims) const {
 diff --git a/tools/server/server-common.h b/tools/server/server-common.h
-index 3d5b3f5e..fd766c1d 100644
+index 3d5b3f5e..7ecac666 100644
 --- a/tools/server/server-common.h
 +++ b/tools/server/server-common.h
-@@ -168,9 +168,7 @@ std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_i
+@@ -168,9 +168,8 @@ std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_i
  struct server_tokens {
      bool has_mtmd = false;
  
@@ -3144,24 +3096,29 @@ index 3d5b3f5e..fd766c1d 100644
 -
 -    using prefix_hash = std::array<uint8_t, 32>; // SHA-256
 +    using prompt_hash = std::array<uint8_t, 32>; // SHA-256
++    using prefix_hash = prompt_hash; // the chained-hash members predate upstream's rename
  
  private: // disallow accessing these members directly, risking out-of-sync
  
-@@ -274,11 +272,8 @@ public:
+@@ -193,6 +192,7 @@ private: // disallow accessing these members directly, risking out-of-sync
  
-     size_t get_common_prefix(const server_tokens & b) const;
+     // chained hashes: entry k covers the first (k + 1) * hash_block_size tokens
+     // set_token() drops the entries after the change, the next append brings them back
++    static constexpr size_t hash_block_size = 64;
+     std::vector<prefix_hash> hashes;
  
--    const std::vector<prefix_hash> & get_prefix_hashes() const { return hashes; }
--
--    // lower bound of get_common_prefix(), b is known only by its prefix hashes
--    // the result is less than one block plus one media chunk below the exact value
--    size_t get_common_prefix_lower(const std::vector<prefix_hash> & b_hashes) const;
+     void update_hashes();
+@@ -280,6 +280,9 @@ public:
+     // the result is less than one block plus one media chunk below the exact value
+     size_t get_common_prefix_lower(const std::vector<prefix_hash> & b_hashes) const;
+ 
 +    // hash of the text tokens and the media ids
 +    prompt_hash get_hash() const;
- 
++
      // split the tokens into message spans, skipping over media chunks
      common_chat_msg_spans find_message_spans(const common_chat_msg_delimiters & delims) const;
-@@ -524,6 +519,25 @@ struct server_slot_stats {
+ 
+@@ -524,6 +527,25 @@ struct server_slot_stats {
      json to_json() const;
  };
  
